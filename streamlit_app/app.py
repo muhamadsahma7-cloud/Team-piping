@@ -4566,7 +4566,7 @@ def page_qc_wcs() -> None:
 
 
 # ------------------------------------------------------------ ISO drawings
-# One PDF per ISO DWG NO, stored in the database (same approach as QC WCS),
+# PDFs per ISO DWG NO (several sheets allowed), stored in the database (same approach as QC WCS),
 # shown on Scan & update so the shop floor can see the drawing from the QR.
 _DWG_MAX_MB = 25
 
@@ -4638,7 +4638,7 @@ def _show_drawings(isos: list[str]) -> None:
         return
     d = db.query(
         "SELECT id, iso_dwg_no, filename FROM iso_drawings "
-        "WHERE iso_dwg_no = ANY(:i) ORDER BY iso_dwg_no", {"i": isos}, ttl=30)
+        "WHERE iso_dwg_no = ANY(:i) ORDER BY iso_dwg_no, filename", {"i": isos}, ttl=30)
     with st.expander(f"📄 ISO drawing ({len(d)})" if len(d) else
                      "📄 ISO drawing — none uploaded"):
         if d.empty:
@@ -4650,7 +4650,7 @@ def _show_drawings(isos: list[str]) -> None:
             imgs = _dwg_images(cn, int(r["id"]))
             for n, png in enumerate(imgs, 1):
                 st.image(png, use_container_width=True,
-                         caption=f"{r['iso_dwg_no']} · page {n}"
+                         caption=f"{r['filename']} · page {n}"
                                  " — tap ⛶ for full screen, pinch to zoom")
             st.download_button(f"⬇ Open PDF  {r['filename']}",
                                _dwg_bytes(cn, int(r["id"])),
@@ -4662,9 +4662,10 @@ def page_iso_drawings() -> None:
     st.header("ISO drawings")
     _ensure_dwg_table(db._conn_name())
     is_admin = st.session_state.get("permission", "") == "all"
-    st.caption("One PDF per ISO DWG NO. Scanning a spool QR shows its drawing "
-               "on Scan & update. Uploading a drawing for an ISO that already "
-               "has one replaces it (new revision).")
+    st.caption("PDFs per ISO DWG NO — an ISO can have several (sheets, "
+               "details). Scanning a spool QR shows them all on Scan & update. "
+               "Uploading a file with the same name as one already on that ISO "
+               "replaces it (new revision); a different name is added.")
 
     isos = db.query("SELECT DISTINCT iso_dwg_no v FROM spools "
                     "WHERE coalesce(iso_dwg_no,'')<>'' ORDER BY 1", ttl=60)["v"].tolist()
@@ -4675,15 +4676,15 @@ def page_iso_drawings() -> None:
                                      "ISO DWG NO", type=["pdf"],
                                      accept_multiple_files=True)
             force = st.selectbox("ISO DWG NO", ["(match from file name)"] + isos,
-                                 help="Only for a single file whose name doesn't "
-                                      "contain the ISO no.")
+                                 help="Pick an ISO to attach ALL the selected "
+                                      "files to it, whatever their names.")
             go = st.form_submit_button("⬆ Upload", type="primary",
                                        use_container_width=True)
         if go and files:
             ok, skipped = [], []
             for f in files:
                 b = f.getvalue()
-                iso = (force if force != "(match from file name)" and len(files) == 1
+                iso = (force if force != "(match from file name)"
                        else _match_iso(f.name, isos))
                 if not iso:
                     skipped.append(f"{f.name} — no ISO DWG NO found in the name")
@@ -4692,7 +4693,8 @@ def page_iso_drawings() -> None:
                     skipped.append(f"{f.name} — over {_DWG_MAX_MB} MB")
                     continue
                 db.transaction([
-                    ("DELETE FROM iso_drawings WHERE iso_dwg_no = :i", {"i": iso}),
+                    ("DELETE FROM iso_drawings WHERE iso_dwg_no = :i "
+                     "AND lower(filename) = lower(:fn)", {"i": iso, "fn": f.name}),
                     ("""INSERT INTO iso_drawings (iso_dwg_no, filename, size_bytes,
                                                   data, uploaded_by)
                         VALUES (:i, :fn, :sz, :dt, :ub)""",
@@ -4712,9 +4714,9 @@ def page_iso_drawings() -> None:
         """SELECT id, iso_dwg_no, filename, coalesce(uploaded_by,'') AS uploaded_by,
                   to_char(uploaded_at AT TIME ZONE 'Asia/Kuala_Lumpur',
                           'YYYY-MM-DD HH24:MI') AS uploaded_at, size_bytes
-             FROM iso_drawings ORDER BY iso_dwg_no""", ttl=0)
+             FROM iso_drawings ORDER BY iso_dwg_no, filename""", ttl=0)
     have = set(meta["iso_dwg_no"])
-    st.subheader(f"Drawings ({len(meta)} of {len(isos)} ISOs)")
+    st.subheader(f"Drawings ({len(meta)} files · {len(have)} of {len(isos)} ISOs)")
     missing = [i for i in isos if i not in have]
     if missing:
         with st.expander(f"ISOs without a drawing ({len(missing)})"):
@@ -4732,14 +4734,15 @@ def page_iso_drawings() -> None:
     if view.empty:
         return
     sel = st.selectbox("Drawing", view["id"].tolist(),
-                       format_func=lambda i: view.loc[view["id"] == i, "iso_dwg_no"].iloc[0])
+                       format_func=lambda i: "  ·  ".join(
+                           view.loc[view["id"] == i, ["iso_dwg_no", "filename"]].iloc[0]))
     row = view[view["id"] == sel].iloc[0]
     cn = db._conn_name()
     for png in _dwg_images(cn, int(sel)):
         st.image(png, use_container_width=True)
     st.download_button(f"⬇ Download {row['filename']}", _dwg_bytes(cn, int(sel)),
                        file_name=row["filename"], mime="application/pdf")
-    if is_admin and st.button(f"🗑 Delete drawing for {row['iso_dwg_no']}"):
+    if is_admin and st.button(f"🗑 Delete {row['filename']}"):
         db.execute("DELETE FROM iso_drawings WHERE id = :i", {"i": int(sel)})
         st.cache_data.clear()
         st.rerun()
