@@ -395,6 +395,8 @@ def login_gate() -> None:
             unsafe_allow_html=True,
         )
         st.subheader("Sign in")
+        if st.session_state.get("kiosk_fail"):
+            st.warning("QR label: " + st.session_state["kiosk_fail"])
         _projs = db.project_list()
         with st.form("login"):
             proj = (st.selectbox("Project", list(_projs)) if _projs else None)
@@ -429,19 +431,35 @@ def kiosk_auth() -> None:
     Set up on the QR labels page; token lives in project_settings."""
     if st.session_state.get("user"):
         return
+    # why a scanned label still landed on the login screen - shown there
+    fail = lambda why: st.session_state.__setitem__("kiosk_fail", why)
     k = st.query_params.get("k")
     if not k:
+        if st.query_params.get("scan"):
+            fail("This label has no kiosk token — it was printed before kiosk "
+                 "mode was enabled. Re-print it from the QR labels page.")
         return
     try:
         s = db.get_settings()
-        if not s.get("kiosk_token") or k != s["kiosk_token"] or not s.get("kiosk_user"):
+        if not s.get("kiosk_token") or not s.get("kiosk_user"):
+            fail("Kiosk mode is switched off on the QR labels page.")
+            return
+        if k != s["kiosk_token"]:
+            fail("This label's kiosk token is out of date — the token was "
+                 "regenerated after it was printed. Re-print it from the QR "
+                 "labels page.")
             return
         row = db.query("SELECT permission FROM user_credentials WHERE username = :u",
                        {"u": s["kiosk_user"]}, ttl=0)
-    except Exception:
+    except Exception as e:
+        fail(f"Kiosk sign-in couldn't reach the database ({type(e).__name__}). "
+             "Scan the label again.")
         return
     if row.empty:
+        fail(f"The kiosk account '{s['kiosk_user']}' no longer exists. Pick "
+             "another on the QR labels page.")
         return
+    st.session_state.pop("kiosk_fail", None)
     st.session_state["user"] = s["kiosk_user"]
     st.session_state["permission"] = row.iloc[0]["permission"]
     st.session_state["kiosk"] = True
