@@ -655,7 +655,7 @@ _PAGE_NAMES = [
     "Overview", "Targets & plan", "Work order summary", "Daily report", "Weekly report",
     "Monthly report", "Update progress", "QC update", "Scan & update",
     "Field workers", "QR labels", "Delivery", "Classified report & master database",
-    "QC WCS", "Inventory", "Manpower", "Activity", "Data admin", "Users",
+    "QC WCS", "ISO drawings", "Inventory", "Manpower", "Activity", "Data admin", "Users",
 ]
 
 
@@ -703,6 +703,7 @@ PAGE_PERMS = {
     "Delivery": ["Painting Delivery", "Site Delivery"],
     "Classified report & master database": ["Generate Reports"],
     "QC WCS": [],
+    "ISO drawings": [],
     "Inventory": ["Inventory"],
     "Manpower": ["Manpower Report"],
     "Activity": [ADMIN],
@@ -3707,6 +3708,7 @@ def page_scan() -> None:
         + _rows + "</table>",
         unsafe_allow_html=True,
     )
+    _show_drawings(sorted({x for x in js["iso_dwg_no"] if x}))
 
     n = len(js)
     m1, m2, m3, m4 = st.columns(4)
@@ -4560,6 +4562,186 @@ def page_qc_wcs() -> None:
         db.execute("DELETE FROM qc_wcs_docs WHERE id = :i", {"i": int(sel)})
         st.cache_data.clear()
         st.success(f"Deleted {row['filename']}.")
+        st.rerun()
+
+
+# ------------------------------------------------------------ ISO drawings
+# One PDF per ISO DWG NO, stored in the database (same approach as QC WCS),
+# shown on Scan & update so the shop floor can see the drawing from the QR.
+_DWG_MAX_MB = 25
+
+
+@st.cache_resource
+def _ensure_dwg_table(conn_name: str) -> bool:
+    """Create iso_drawings once per project; RLS only when not already on
+    (ALTER TABLE's exclusive lock would otherwise queue behind readers)."""
+    from sqlalchemy import text as _t
+    with db.engine().begin() as cx:
+        cx.execute(_t("""CREATE TABLE IF NOT EXISTS public.iso_drawings (
+            id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            iso_dwg_no  text NOT NULL,
+            filename    text NOT NULL,
+            size_bytes  bigint,
+            data        bytea NOT NULL,
+            uploaded_by text,
+            uploaded_at timestamptz NOT NULL DEFAULT now())"""))
+        cx.execute(_t("CREATE INDEX IF NOT EXISTS idx_iso_drawings_iso "
+                      "ON public.iso_drawings (iso_dwg_no)"))
+        if not cx.execute(_t("SELECT relrowsecurity FROM pg_class WHERE oid = "
+                             "'public.iso_drawings'::regclass")).scalar():
+            cx.execute(_t("ALTER TABLE public.iso_drawings ENABLE ROW LEVEL SECURITY"))
+    return True
+
+
+def _norm_key(s: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(s).upper())
+
+
+def _match_iso(filename: str, isos: list[str]) -> str | None:
+    """The ISO DWG NO a file name contains (ignoring spaces, dashes, quotes,
+    case); the longest wins, so 'P7556' doesn't beat 'P75561'."""
+    f = _norm_key(filename.rsplit(".", 1)[0])
+    hits = [i for i in isos if _norm_key(i) and _norm_key(i) in f]
+    return max(hits, key=lambda i: len(_norm_key(i))) if hits else None
+
+
+@st.cache_data(ttl=600, show_spinner="Fetching drawing…")
+def _dwg_bytes(conn_name: str, dwg_id: int) -> bytes:
+    # raw engine: the SQL-connection cache can't serialize a bytea DataFrame
+    from sqlalchemy import text as _t
+    with db.engine().connect() as cx:
+        row = cx.execute(_t("SELECT data FROM iso_drawings WHERE id = :i"),
+                         {"i": dwg_id}).first()
+    return bytes(row[0]) if row and row[0] is not None else b""
+
+
+@st.cache_data(ttl=600, show_spinner="Rendering drawing…")
+def _dwg_images(conn_name: str, dwg_id: int, max_pages: int = 4) -> list[bytes]:
+    """PDF pages as PNGs - phones don't show an embedded PDF, but an image
+    opens full-screen and pinch-zooms. Empty if PyMuPDF isn't installed."""
+    try:
+        import fitz
+    except ImportError:
+        return []
+    out = []
+    with fitz.open(stream=_dwg_bytes(conn_name, dwg_id), filetype="pdf") as doc:
+        for page in list(doc)[:max_pages]:
+            out.append(page.get_pixmap(dpi=150).tobytes("png"))
+    return out
+
+
+def _show_drawings(isos: list[str]) -> None:
+    """Drawing viewer for the Scan & update page (collapsed - saves phone data)."""
+    _ensure_dwg_table(db._conn_name())
+    isos = [i for i in isos if i]
+    if not isos:
+        return
+    d = db.query(
+        "SELECT id, iso_dwg_no, filename FROM iso_drawings "
+        "WHERE iso_dwg_no = ANY(:i) ORDER BY iso_dwg_no", {"i": isos}, ttl=30)
+    with st.expander(f"📄 ISO drawing ({len(d)})" if len(d) else
+                     "📄 ISO drawing — none uploaded"):
+        if d.empty:
+            st.caption("No drawing uploaded for this ISO yet (admin: **ISO "
+                       "drawings** page).")
+            return
+        cn = db._conn_name()
+        for _, r in d.iterrows():
+            imgs = _dwg_images(cn, int(r["id"]))
+            for n, png in enumerate(imgs, 1):
+                st.image(png, use_container_width=True,
+                         caption=f"{r['iso_dwg_no']} · page {n}"
+                                 " — tap ⛶ for full screen, pinch to zoom")
+            st.download_button(f"⬇ Open PDF  {r['filename']}",
+                               _dwg_bytes(cn, int(r["id"])),
+                               file_name=r["filename"], mime="application/pdf",
+                               key=f"dwg_dl_{r['id']}", use_container_width=True)
+
+
+def page_iso_drawings() -> None:
+    st.header("ISO drawings")
+    _ensure_dwg_table(db._conn_name())
+    is_admin = st.session_state.get("permission", "") == "all"
+    st.caption("One PDF per ISO DWG NO. Scanning a spool QR shows its drawing "
+               "on Scan & update. Uploading a drawing for an ISO that already "
+               "has one replaces it (new revision).")
+
+    isos = db.query("SELECT DISTINCT iso_dwg_no v FROM spools "
+                    "WHERE coalesce(iso_dwg_no,'')<>'' ORDER BY 1", ttl=60)["v"].tolist()
+
+    if is_admin:
+        with st.form("dwg_upload", clear_on_submit=True):
+            files = st.file_uploader("Drawing PDF(s) — file name must contain the "
+                                     "ISO DWG NO", type=["pdf"],
+                                     accept_multiple_files=True)
+            force = st.selectbox("ISO DWG NO", ["(match from file name)"] + isos,
+                                 help="Only for a single file whose name doesn't "
+                                      "contain the ISO no.")
+            go = st.form_submit_button("⬆ Upload", type="primary",
+                                       use_container_width=True)
+        if go and files:
+            ok, skipped = [], []
+            for f in files:
+                b = f.getvalue()
+                iso = (force if force != "(match from file name)" and len(files) == 1
+                       else _match_iso(f.name, isos))
+                if not iso:
+                    skipped.append(f"{f.name} — no ISO DWG NO found in the name")
+                    continue
+                if len(b) > _DWG_MAX_MB * 1024 * 1024:
+                    skipped.append(f"{f.name} — over {_DWG_MAX_MB} MB")
+                    continue
+                db.transaction([
+                    ("DELETE FROM iso_drawings WHERE iso_dwg_no = :i", {"i": iso}),
+                    ("""INSERT INTO iso_drawings (iso_dwg_no, filename, size_bytes,
+                                                  data, uploaded_by)
+                        VALUES (:i, :fn, :sz, :dt, :ub)""",
+                     {"i": iso, "fn": f.name, "sz": len(b), "dt": b,
+                      "ub": st.session_state.get("user")}),
+                ])
+                ok.append(f"{f.name} → {iso}")
+            st.cache_data.clear()
+            if ok:
+                st.success("Uploaded:\n\n" + "\n\n".join(ok))
+            if skipped:
+                st.warning("Skipped:\n\n" + "\n\n".join(skipped))
+    else:
+        st.caption("View only — an admin uploads drawings.")
+
+    meta = db.query(
+        """SELECT id, iso_dwg_no, filename, coalesce(uploaded_by,'') AS uploaded_by,
+                  to_char(uploaded_at AT TIME ZONE 'Asia/Kuala_Lumpur',
+                          'YYYY-MM-DD HH24:MI') AS uploaded_at, size_bytes
+             FROM iso_drawings ORDER BY iso_dwg_no""", ttl=0)
+    have = set(meta["iso_dwg_no"])
+    st.subheader(f"Drawings ({len(meta)} of {len(isos)} ISOs)")
+    missing = [i for i in isos if i not in have]
+    if missing:
+        with st.expander(f"ISOs without a drawing ({len(missing)})"):
+            st.write(", ".join(missing))
+    if meta.empty:
+        return
+    q = st.text_input("Filter by ISO / file name")
+    view = (meta[meta["iso_dwg_no"].str.contains(q, case=False, regex=False)
+                 | meta["filename"].str.contains(q, case=False, regex=False)]
+            if q.strip() else meta)
+    st.dataframe(view.assign(size=(view["size_bytes"] / 1024).round(0)
+                             .astype("Int64").astype(str) + " KB")
+                 [["iso_dwg_no", "filename", "uploaded_by", "uploaded_at", "size"]],
+                 use_container_width=True, hide_index=True)
+    if view.empty:
+        return
+    sel = st.selectbox("Drawing", view["id"].tolist(),
+                       format_func=lambda i: view.loc[view["id"] == i, "iso_dwg_no"].iloc[0])
+    row = view[view["id"] == sel].iloc[0]
+    cn = db._conn_name()
+    for png in _dwg_images(cn, int(sel)):
+        st.image(png, use_container_width=True)
+    st.download_button(f"⬇ Download {row['filename']}", _dwg_bytes(cn, int(sel)),
+                       file_name=row["filename"], mime="application/pdf")
+    if is_admin and st.button(f"🗑 Delete drawing for {row['iso_dwg_no']}"):
+        db.execute("DELETE FROM iso_drawings WHERE id = :i", {"i": int(sel)})
+        st.cache_data.clear()
         st.rerun()
 
 
@@ -5491,6 +5673,7 @@ _PAGE_FUNCS = {
     "Delivery": page_delivery,
     "Classified report & master database": page_reports,
     "QC WCS": page_qc_wcs,
+    "ISO drawings": page_iso_drawings,
     "Inventory": page_inventory,
     "Manpower": page_manpower,
     "Activity": page_activity,
@@ -5504,7 +5687,7 @@ _NAV_GROUPS = {
     "Shop floor": ["Update progress", "QC update", "Scan & update",
                    "Field workers", "QR labels"],
     "Records":    ["Delivery", "Classified report & master database", "QC WCS",
-                   "Inventory", "Manpower"],
+                   "ISO drawings", "Inventory", "Manpower"],
     "Admin":      ["Activity", "Data admin", "Users"],
 }
 # Material line icons: render the same on every device, unlike emoji
@@ -5523,6 +5706,7 @@ _NAV_ICONS = {
     "Delivery": ":material/local_shipping:",
     "Classified report & master database": ":material/summarize:",
     "QC WCS": ":material/verified:",
+    "ISO drawings": ":material/architecture:",
     "Inventory": ":material/inventory_2:",
     "Manpower": ":material/groups:",
     "Activity": ":material/history:",
