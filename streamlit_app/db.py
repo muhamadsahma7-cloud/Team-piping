@@ -126,7 +126,15 @@ def get_settings() -> dict:
 def set_settings(values: dict) -> None:
     with _conn().session as s:
         s.execute(text(_SETTINGS_DDL))
-        s.execute(text("ALTER TABLE project_settings ENABLE ROW LEVEL SECURITY"))
+        # ALTER TABLE takes an ACCESS EXCLUSIVE lock, which queues behind every
+        # pooled connection that has read project_settings and then trips the
+        # statement timeout (QueryCanceled). RLS is normally on already, so
+        # only run it when it isn't.
+        rls_on = s.execute(text(
+            "SELECT relrowsecurity FROM pg_class "
+            "WHERE oid = 'public.project_settings'::regclass")).scalar()
+        if not rls_on:
+            s.execute(text("ALTER TABLE project_settings ENABLE ROW LEVEL SECURITY"))
         for k, v in values.items():
             s.execute(
                 text("""INSERT INTO project_settings (key, value) VALUES (:k, :v)
