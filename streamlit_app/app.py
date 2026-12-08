@@ -732,15 +732,12 @@ with st.sidebar:
 _ISO = "^[0-9]{4}-[0-9]{2}-[0-9]{2}"
 
 # Straight pipe (Spool type) doesn't need fit-up/welding dates to be ready
-# to release. Explicit spool_type wins; blank falls back to the legacy
-# 'DWG SPOOL NO starts with SP-SPL' guess (mirrors reports._is_straight_pipe).
-# nullif(...,'') matters: coalesce only falls through on NULL, so a
-# spool_type of '' or '   ' would otherwise answer FALSE outright and skip
-# the SP-SPL fallback entirely. coalesce(...,false) keeps a NULL
-# dwg_spool_no from turning the whole expression NULL under NOT (...).
+# to release. Spool type alone decides (Straight Pipe | Fabricated Spool);
+# blank counts as Fabricated Spool (mirrors reports._is_straight_pipe).
+# coalesce(...,false) keeps a NULL spool_type from turning the whole
+# expression NULL under NOT (...).
 _IS_STRAIGHT_SQL = (
-    "coalesce(upper(trim(nullif(trim(spool_type),''))) LIKE 'STRAIGHT%',"
-    " dwg_spool_no LIKE 'SP-SPL%', false)"
+    "coalesce(upper(trim(spool_type)) LIKE 'STRAIGHT%', false)"
 )
 
 _STATS_SQL = f"""
@@ -817,14 +814,13 @@ sp_issued AS (
            -- classify()'s vals.iloc[0] on an unordered SELECT * - not
            -- max(), which would pick 'Straight Pipe' over 'Fabricated
            -- Spool' purely because S > F alphabetically); blank
-           -- altogether falls back to the legacy 'DWG SPOOL NO starts
-           -- with SP-SPL' guess.
+           -- altogether counts as Fabricated Spool.
            coalesce(
              upper(trim(
                (array_agg(nullif(trim(spool_type), '') ORDER BY id)
                   FILTER (WHERE nullif(trim(spool_type), '') IS NOT NULL))[1]
              )) LIKE 'STRAIGHT%',
-             bool_and(dwg_spool_no LIKE 'SP-SPL%')
+             false
            )                                                              AS is_straight,
            bool_or(lower(coalesce(status,''))='issued'
              AND upper(trim(coalesce(workable,'')))='Y')                  AS is_issued
@@ -3434,8 +3430,7 @@ def _ensure_security(conn_name: str) -> bool:
 @st.cache_resource
 def _ensure_spool_type(conn_name: str) -> bool:
     """Idempotent DDL: spools.spool_type (Straight Pipe | Fabricated Spool),
-    distinguishing straight pipe from fabricated spool explicitly instead of
-    the old 'dwg_spool_no starts with SP-SPL' guess. Runs once per connected
+    distinguishing straight pipe from fabricated spool. Runs once per connected
     project (conn_name is part of the cache key, else a multi-project
     deployment only ever provisions whichever database happened to be
     connected first)."""
@@ -3897,12 +3892,23 @@ def page_field_workers() -> None:
 _SPOOL_KEY = ("iso_dwg_no", "line_no", "iso_run_no", "dwg_spool_no")
 
 
+def _qr_scope(alias: str = "") -> str:
+    """Rows that get a QR label: shop spools, plus straight pipe (Spool type)
+    even when it's field-run - it's still a physical piece that gets tracked
+    and delivered. `alias` qualifies the columns for self-joins (s / g)."""
+    p = f"{alias}." if alias else ""
+    straight = f"coalesce(upper(trim({p}spool_type)) LIKE 'STRAIGHT%', false)"
+    return f"({p}shop_field='S' OR {straight})"
+
+
 def page_qr_labels() -> None:
     st.header("🏷️ QR labels")
     _ensure_qr_schema(db._conn_name())
-    st.caption("One QR per spool (ISO dwg · line · page · dwg spool). The label "
-               "also prints WO / batch / material. Scanning it lists every joint "
-               "on that spool to update.")
+    _ensure_spool_type(db._conn_name())   # _qr_scope reads spools.spool_type
+    st.caption("One QR per spool (ISO dwg · line · page · dwg spool) — shop "
+               "spools and every straight pipe (Spool type), shop or field. The "
+               "label also prints WO / batch / material. Scanning it lists every "
+               "joint on that spool to update.")
 
     settings = db.get_settings()
     saved_url = settings.get("app_url", "")
@@ -3965,7 +3971,7 @@ def page_qr_labels() -> None:
     stat = db.query(
         f"""WITH g AS (
               SELECT {grp}, bool_or(coalesce(qr_id,'')<>'') AS coded
-                FROM spools WHERE shop_field='S' GROUP BY {grp}
+                FROM spools WHERE {_qr_scope()} GROUP BY {grp}
             )
             SELECT count(*) FILTER (WHERE coded)          AS have,
                    count(*) FILTER (WHERE NOT coded)      AS miss,
@@ -3977,9 +3983,9 @@ def page_qr_labels() -> None:
     # joints that belong to a coded spool but have no code yet (added by re-import)
     partial = int(db.query(
         f"""SELECT count(*) n FROM spools s
-             WHERE s.shop_field='S' AND coalesce(s.qr_id,'')=''
+             WHERE {_qr_scope('s')} AND coalesce(s.qr_id,'')=''
                AND EXISTS (SELECT 1 FROM spools g
-                           WHERE g.shop_field='S' AND coalesce(g.qr_id,'')<>''
+                           WHERE {_qr_scope('g')} AND coalesce(g.qr_id,'')<>''
                              AND {gcond})""",
         ttl=0,
     ).iloc[0]["n"])
@@ -3994,14 +4000,14 @@ def page_qr_labels() -> None:
             filled = db.write(
                 f"""UPDATE spools s SET qr_id = x.code
                       FROM (SELECT {grp}, max(qr_id) AS code FROM spools
-                             WHERE shop_field='S' AND coalesce(qr_id,'')<>''
+                             WHERE {_qr_scope()} AND coalesce(qr_id,'')<>''
                              GROUP BY {grp}) x
-                     WHERE s.shop_field='S' AND coalesce(s.qr_id,'')=''
+                     WHERE {_qr_scope('s')} AND coalesce(s.qr_id,'')=''
                        AND {" AND ".join(f"coalesce(s.{c},'')=coalesce(x.{c},'')" for c in _SPOOL_KEY)}"""
             )
         groups = db.query(
             f"""SELECT {", ".join(f"coalesce({c},'') AS {c}" for c in _SPOOL_KEY)}
-                  FROM spools WHERE shop_field='S'
+                  FROM spools WHERE {_qr_scope()}
                  GROUP BY {grp} HAVING bool_and(coalesce(qr_id,'')='')""",
             ttl=0,
         )
@@ -4010,7 +4016,7 @@ def page_qr_labels() -> None:
             try:
                 db.execute_many(
                     f"UPDATE spools SET qr_id = :qc "
-                    f"WHERE shop_field='S' AND coalesce(qr_id,'')='' AND {cond}",
+                    f"WHERE {_qr_scope()} AND coalesce(qr_id,'')='' AND {cond}",
                     [{**{c: row[c] for c in _SPOOL_KEY}, "qc": qr.new_code()}
                      for _, row in groups.iterrows()],
                 )
@@ -4028,24 +4034,24 @@ def page_qr_labels() -> None:
 
     with st.expander("Re-code every spool (wipe and start over)"):
         st.caption("Use this if the codes were built with a different spool "
-                   "grouping (e.g. one QR per joint). It clears every shop qr_id "
-                   "and assigns one fresh code per spool. Scan history stays "
+                   "grouping (e.g. one QR per joint). It clears every shop / "
+                   "straight-pipe qr_id and assigns one fresh code per spool. Scan history stays "
                    "readable but stops linking to the joint. Re-print afterwards.")
-        if st.button("♻ Wipe & re-code all shop spools"):
+        if st.button("♻ Wipe & re-code all shop + straight-pipe spools"):
             try:
                 db.execute("DROP INDEX IF EXISTS public.uq_spools_qr_id")
             except Exception:
                 pass
-            db.write("UPDATE spools SET qr_id = NULL WHERE shop_field='S'")
+            db.write(f"UPDATE spools SET qr_id = NULL WHERE {_qr_scope()}")
             fresh = db.query(
                 f"""SELECT {", ".join(f"coalesce({c},'') AS {c}" for c in _SPOOL_KEY)}
-                      FROM spools WHERE shop_field='S' GROUP BY {grp}""",
+                      FROM spools WHERE {_qr_scope()} GROUP BY {grp}""",
                 ttl=0,
             )
             cond = " AND ".join(f"coalesce({c},'') = :{c}" for c in _SPOOL_KEY)
             db.execute_many(
                 f"UPDATE spools SET qr_id = :qc "
-                f"WHERE shop_field='S' AND coalesce(qr_id,'')='' AND {cond}",
+                f"WHERE {_qr_scope()} AND coalesce(qr_id,'')='' AND {cond}",
                 [{**{c: row[c] for c in _SPOOL_KEY}, "qc": qr.new_code()}
                  for _, row in fresh.iterrows()],
             )
@@ -4056,11 +4062,14 @@ def page_qr_labels() -> None:
     st.divider()
     st.subheader("Print sheet")
     scope = st.radio("Which spools",
-                     ["By work order", "By batch", "By ISO drawing", "All shop spools"],
+                     ["By work order", "By batch", "By ISO drawing",
+                      "Straight pipe only", "All (shop + straight pipe)"],
                      horizontal=True)
     filt, params = "", {}
+    if scope == "Straight pipe only":
+        filt = f"AND {_IS_STRAIGHT_SQL}"
     _pick_from = lambda c: db.query(
-        f"SELECT DISTINCT {c} v FROM spools WHERE shop_field='S' "
+        f"SELECT DISTINCT {c} v FROM spools WHERE {_qr_scope()} "
         f"AND coalesce({c},'')<>'' ORDER BY 1", ttl=0)["v"].tolist()
     if scope == "By work order":
         params = {"v": st.selectbox("WO no", _pick_from("wo_no"))}
@@ -4087,7 +4096,7 @@ def page_qr_labels() -> None:
                    to_char(max(joint_size), 'FM999990.###')             AS size,
                    count(*)                                              AS joints
               FROM spools
-             WHERE shop_field='S' AND coalesce(qr_id,'')<>'' {filt}
+             WHERE {_qr_scope()} AND coalesce(qr_id,'')<>'' {filt}
              GROUP BY qr_id
              ORDER BY 4, 7""",
         params, ttl=0,
@@ -4187,14 +4196,14 @@ def _delivery_worklist(kind: str) -> None:
                    bool_or(coalesce(trim(site_delivery_date),'')<>'')     AS any_site_sent,
                    bool_or(upper(trim(coalesce(paint_status,''))) = 'YES') AS needs_paint,
                    -- explicit spool_type wins, first non-blank in id order when a
-                   -- spool's joints disagree; blank falls back to the legacy
-                   -- SP-SPL prefix guess (mirrors reports._is_straight_pipe)
+                   -- spool's joints disagree; blank counts as Fabricated Spool
+                   -- (mirrors reports._is_straight_pipe)
                    coalesce(
                      upper(trim(
                        (array_agg(nullif(trim(spool_type), '') ORDER BY id)
                           FILTER (WHERE nullif(trim(spool_type), '') IS NOT NULL))[1]
                      )) LIKE 'STRAIGHT%',
-                     bool_and(dwg_spool_no LIKE 'SP-SPL%')
+                     false
                    )                                                     AS is_straight,
                    -- fabricated (non-straight) spools only need their SHOP-side
                    -- joints welded, same as classify() (sdf[shop_field=='S']) -

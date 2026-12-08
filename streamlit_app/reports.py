@@ -23,16 +23,14 @@ _SS_PAINT_SKIP = {"SS", "SS304", "SS316"}
 
 
 def _is_straight_pipe(sdf: pd.DataFrame) -> bool:
-    """Straight pipe vs fabricated spool. Prefers the explicit spool_type
-    column (set via master Excel import or Data admin); falls back to the
-    legacy 'DWG SPOOL NO starts with SP-SPL' guess for rows not yet
-    annotated, so older un-annotated data keeps classifying the same way."""
+    """Straight pipe vs fabricated spool, from the spool_type column (set via
+    master Excel import or Data admin). Blank counts as Fabricated Spool."""
     if "spool_type" in sdf.columns:
         vals = sdf["spool_type"].fillna("").astype(str).str.strip()
         vals = vals[vals != ""]
         if not vals.empty:
             return vals.iloc[0].upper().startswith("STRAIGHT")
-    return sdf["dwg_spool_no"].str.startswith("SP-SPL").all()
+    return False
 
 
 def classify(df: pd.DataFrame) -> pd.DataFrame:
