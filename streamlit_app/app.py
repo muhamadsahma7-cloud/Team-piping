@@ -3731,13 +3731,15 @@ def page_scan() -> None:
         "SELECT id, name, trade, coalesce(stamp_no,'') AS stamp_no, pin "
         "FROM field_workers WHERE active ORDER BY name", ttl=0,
     )
-    with st.expander("➕ New fitter / welder? Register your name",
-                     expanded=st.session_state.get("reg_scan_expanded", False)):
-        _register_worker_form(key="reg_scan", expanded_key="reg_scan_expanded",
-                              prefill_name_key="scan_who_text")
+    reg_off = _worker_reg_off()
+    if not reg_off:
+        with st.expander("➕ New fitter / welder? Register your name",
+                         expanded=st.session_state.get("reg_scan_expanded", False)):
+            _register_worker_form(key="reg_scan", expanded_key="reg_scan_expanded",
+                                  prefill_name_key="scan_who_text")
     if allw.empty:
-        st.warning("No fitter / welder registered yet — register above, then it "
-                   "appears here.")
+        st.warning("No active fitter / welder."
+                   + ("" if reg_off else " Register above, then it appears here."))
         return
 
     # Tap-to-fill recent names - this is server-side (who last used the app,
@@ -3775,8 +3777,8 @@ def page_scan() -> None:
         elif matches:
             who = st.radio("Which one is you?", matches, key="scan_who_pick")
         else:
-            st.warning(f"No fitter/welder matches \"{q}\". Check spelling, or "
-                       "register above.")
+            st.warning(f"No fitter/welder matches \"{q}\". Check spelling"
+                       + ("." if reg_off else ", or register above."))
     if not who:
         st.info("Type your name above to continue.")
         _scan_history(code)
@@ -3877,6 +3879,11 @@ def page_scan() -> None:
     _scan_history(code)
 
 
+def _worker_reg_off() -> bool:
+    """Admin switch on Field workers: temporarily no new registrations."""
+    return db.get_settings().get("worker_reg_off") == "1"
+
+
 def page_field_workers() -> None:
     st.header("🦺 Field workers")
     _ensure_qr_schema(db._conn_name())
@@ -3885,7 +3892,19 @@ def page_field_workers() -> None:
     is_admin = st.session_state.get("permission", "") == "all"
 
     st.subheader("Register")
-    _register_worker_form(key="reg_fw")
+    reg_off = _worker_reg_off()
+    if is_admin:
+        # temporary stop on new names - here and on the Scan & update screen
+        _off = st.toggle("Disable registration (temporary)", value=reg_off,
+                         help="Hides the register form here and on Scan & update. "
+                              "Already-registered active workers can still scan.")
+        if _off != reg_off:
+            db.set_settings({"worker_reg_off": "1" if _off else ""})
+            st.rerun()
+    if reg_off:
+        st.info("Registration is disabled. An admin can switch it back on here.")
+    else:
+        _register_worker_form(key="reg_fw")
 
     st.divider()
     st.subheader("Registered")
