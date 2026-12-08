@@ -439,28 +439,54 @@ def kiosk_auth() -> None:
             fail("This label has no kiosk token — it was printed before kiosk "
                  "mode was enabled. Re-print it from the QR labels page.")
         return
-    try:
-        s = db.get_settings()
-        if not s.get("kiosk_token") or not s.get("kiosk_user"):
-            fail("Kiosk mode is switched off on the QR labels page.")
-            return
-        if k != s["kiosk_token"]:
+    # A scan arrives with no project chosen, so look for the token in every
+    # project's settings (multi-project deployment) and sign in to the one
+    # that issued it - not just the default connection.
+    projs = list(db.project_list().items()) or [(None, db.DEFAULT_CONN)]
+    found, any_on, errs = None, False, []
+    for pname, cname in projs:
+        try:
+            df = db._conn_for(cname).query(
+                "SELECT key, value FROM project_settings "
+                "WHERE key IN ('kiosk_token','kiosk_user')", ttl=0)
+        except Exception as e:
+            errs.append(f"{pname or cname}: {type(e).__name__}")
+            continue
+        s = dict(zip(df["key"], df["value"]))
+        if s.get("kiosk_token") and s.get("kiosk_user"):
+            any_on = True
+            if k == s["kiosk_token"]:
+                found = (pname, cname, s["kiosk_user"])
+                break
+    if not found:
+        if errs and not any_on:
+            fail("Kiosk sign-in couldn't read the database ("
+                 + "; ".join(errs) + "). Scan the label again.")
+        elif any_on:
             fail("This label's kiosk token is out of date — the token was "
                  "regenerated after it was printed. Re-print it from the QR "
                  "labels page.")
-            return
-        row = db.query("SELECT permission FROM user_credentials WHERE username = :u",
-                       {"u": s["kiosk_user"]}, ttl=0)
+        else:
+            fail("Kiosk mode is switched off on the QR labels page.")
+        return
+    pname, cname, kuser = found
+    try:
+        row = db._conn_for(cname).query(
+            "SELECT permission FROM user_credentials WHERE username = :u",
+            params={"u": kuser}, ttl=0)
     except Exception as e:
-        fail(f"Kiosk sign-in couldn't reach the database ({type(e).__name__}). "
+        fail(f"Kiosk sign-in couldn't read the database ({type(e).__name__}). "
              "Scan the label again.")
         return
     if row.empty:
-        fail(f"The kiosk account '{s['kiosk_user']}' no longer exists. Pick "
-             "another on the QR labels page.")
+        fail(f"The kiosk account '{kuser}' no longer exists. Pick another on "
+             "the QR labels page.")
         return
     st.session_state.pop("kiosk_fail", None)
-    st.session_state["user"] = s["kiosk_user"]
+    if pname is not None:                 # multi-project: open the right DB
+        st.session_state["conn_name"] = cname
+        st.session_state["project"] = pname
+    st.session_state["user"] = kuser
     st.session_state["permission"] = row.iloc[0]["permission"]
     st.session_state["kiosk"] = True
 
