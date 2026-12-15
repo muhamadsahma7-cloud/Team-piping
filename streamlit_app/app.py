@@ -682,7 +682,7 @@ KNOWN_TOKENS = [
     "all", "Spools", "Project Summary", "Targets", "Update Fit-Up", "Update Welding",
     "Update IRN", "QC Update", "Painting Delivery", "Site Delivery",
     "Generate Reports", "Inventory",
-    "Manpower Report", "QC WCS", "Field Scan",
+    "Manpower Report", "QC WCS", "Field Scan", "QR Labels",
 ]
 ADMIN = "__admin__"   # page tokens that only 'all' can satisfy
 
@@ -699,7 +699,7 @@ PAGE_PERMS = {
     "QC update": ["QC Update"],
     "Scan & update": ["Field Scan", "Update Fit-Up", "Update Welding"],
     "Field workers": [ADMIN],
-    "QR labels": [ADMIN],
+    "QR labels": ["QR Labels"],
     "Delivery": ["Painting Delivery", "Site Delivery"],
     "Classified report & master database": ["Generate Reports"],
     "QC WCS": [],
@@ -3976,57 +3976,61 @@ def page_qr_labels() -> None:
                "joint on that spool to update.")
 
     settings = db.get_settings()
+    is_admin = st.session_state.get("permission", "") == "all"
     saved_url = settings.get("app_url", "")
-    typed = st.text_input(
+    if not is_admin:
+        st.caption("App URL, kiosk mode and wipe & re-code are admin-only.")
+    typed = saved_url if not is_admin else st.text_input(
         "App URL (goes inside every QR)", value=saved_url,
         placeholder="https://your-app.streamlit.app",
         help="Just the site address — no ?theme=… or other bits. Anything after "
              "the domain is stripped automatically.",
     )
     base = qr.clean_base(typed)               # drop any pasted ?query / #fragment
-    if base and base != typed.strip():
+    if is_admin and base and base != typed.strip():
         st.caption(f"Will use: `{base}`")
-    if base and base != saved_url and st.button("Save app URL"):
+    if is_admin and base and base != saved_url and st.button("Save app URL"):
         db.set_settings({"app_url": base})
         st.success(f"Saved `{base}`.")
         st.rerun()
-    elif saved_url and qr.clean_base(saved_url) != saved_url:
+    elif is_admin and saved_url and qr.clean_base(saved_url) != saved_url:
         st.warning(f"The saved URL has extra bits — click **Save app URL** to "
                    f"fix it to `{qr.clean_base(saved_url)}`, then rebuild the sheet.")
 
     # -- kiosk sign-in: bake &k=<token> into every QR so the phone never
     #    sees the login screen (auto-signs-in as a scan-only account) ------
-    with st.expander("📵 Skip the login screen on the shop floor (kiosk mode)",
-                     expanded=bool(settings.get("kiosk_token"))):
-        st.caption("Bakes a token into every QR that auto-signs-in as the "
-                   "account below — no username / password on the phone. Use it "
-                   "**only** with an account that has just the shop-floor QR "
-                   "grant: anyone who photographs a label can open the scan tab "
-                   "as that account (each scan is still signed with the "
-                   "worker's own name + PIN). Re-print the labels after you "
-                   "enable or regenerate.")
-        _users = db.query("SELECT username, permission FROM user_credentials "
-                          "ORDER BY username", ttl=0)
-        _scan_only = [u for u, p in zip(_users["username"], _users["permission"])
-                      if {t.strip() for t in str(p).split(",")} == {"Field Scan"}]
-        _opts = _scan_only or list(_users["username"])
-        cur_user = settings.get("kiosk_user", "")
-        idx = _opts.index(cur_user) if cur_user in _opts else 0
-        ku = st.selectbox("Auto-sign-in as", _opts, index=idx,
-                          help="Recommended: an account with only 'Shop-floor QR scan'.")
-        cc = st.columns(2)
-        if cc[0].button("Enable / regenerate token", type="primary"):
-            db.set_settings({"kiosk_token": qr.new_code(16), "kiosk_user": ku})
-            st.cache_data.clear()
-            st.success("Kiosk enabled. Re-build and re-print the label sheet.")
-            st.rerun()
-        if settings.get("kiosk_token"):
-            if cc[1].button("Disable kiosk"):
-                db.set_settings({"kiosk_token": "", "kiosk_user": ""})
+    if is_admin:
+        with st.expander("📵 Skip the login screen on the shop floor (kiosk mode)",
+                         expanded=bool(settings.get("kiosk_token"))):
+            st.caption("Bakes a token into every QR that auto-signs-in as the "
+                       "account below — no username / password on the phone. Use it "
+                       "**only** with an account that has just the shop-floor QR "
+                       "grant: anyone who photographs a label can open the scan tab "
+                       "as that account (each scan is still signed with the "
+                       "worker's own name + PIN). Re-print the labels after you "
+                       "enable or regenerate.")
+            _users = db.query("SELECT username, permission FROM user_credentials "
+                              "ORDER BY username", ttl=0)
+            _scan_only = [u for u, p in zip(_users["username"], _users["permission"])
+                          if {t.strip() for t in str(p).split(",")} == {"Field Scan"}]
+            _opts = _scan_only or list(_users["username"])
+            cur_user = settings.get("kiosk_user", "")
+            idx = _opts.index(cur_user) if cur_user in _opts else 0
+            ku = st.selectbox("Auto-sign-in as", _opts, index=idx,
+                              help="Recommended: an account with only 'Shop-floor QR scan'.")
+            cc = st.columns(2)
+            if cc[0].button("Enable / regenerate token", type="primary"):
+                db.set_settings({"kiosk_token": qr.new_code(16), "kiosk_user": ku})
                 st.cache_data.clear()
-                st.success("Kiosk disabled. Labels now open the login screen.")
+                st.success("Kiosk enabled. Re-build and re-print the label sheet.")
                 st.rerun()
-            st.info(f"Active — QRs auto-sign-in as **{settings.get('kiosk_user','?')}**.")
+            if settings.get("kiosk_token"):
+                if cc[1].button("Disable kiosk"):
+                    db.set_settings({"kiosk_token": "", "kiosk_user": ""})
+                    st.cache_data.clear()
+                    st.success("Kiosk disabled. Labels now open the login screen.")
+                    st.rerun()
+                st.info(f"Active — QRs auto-sign-in as **{settings.get('kiosk_user','?')}**.")
 
     kiosk_token = settings.get("kiosk_token", "")
 
@@ -4097,32 +4101,33 @@ def page_qr_labels() -> None:
                    + (f", topped up {filled} joint(s)." if filled else "."))
         st.rerun()
 
-    with st.expander("Re-code every spool (wipe and start over)"):
-        st.caption("Use this if the codes were built with a different spool "
-                   "grouping (e.g. one QR per joint). It clears every shop / "
-                   "straight-pipe qr_id and assigns one fresh code per spool. Scan history stays "
-                   "readable but stops linking to the joint. Re-print afterwards.")
-        if st.button("♻ Wipe & re-code all shop + straight-pipe spools"):
-            try:
-                db.execute("DROP INDEX IF EXISTS public.uq_spools_qr_id")
-            except Exception:
-                pass
-            db.write(f"UPDATE spools SET qr_id = NULL WHERE {_qr_scope()}")
-            fresh = db.query(
-                f"""SELECT {", ".join(f"coalesce({c},'') AS {c}" for c in _SPOOL_KEY)}
-                      FROM spools WHERE {_qr_scope()} GROUP BY {grp}""",
-                ttl=0,
-            )
-            cond = " AND ".join(f"coalesce({c},'') = :{c}" for c in _SPOOL_KEY)
-            db.execute_many(
-                f"UPDATE spools SET qr_id = :qc "
-                f"WHERE {_qr_scope()} AND coalesce(qr_id,'')='' AND {cond}",
-                [{**{c: row[c] for c in _SPOOL_KEY}, "qc": qr.new_code()}
-                 for _, row in fresh.iterrows()],
-            )
-            st.cache_data.clear()
-            st.success(f"Re-coded {len(fresh)} spool(s). Rebuild and re-print.")
-            st.rerun()
+    if is_admin:
+        with st.expander("Re-code every spool (wipe and start over)"):
+            st.caption("Use this if the codes were built with a different spool "
+                       "grouping (e.g. one QR per joint). It clears every shop / "
+                       "straight-pipe qr_id and assigns one fresh code per spool. Scan history stays "
+                       "readable but stops linking to the joint. Re-print afterwards.")
+            if st.button("♻ Wipe & re-code all shop + straight-pipe spools"):
+                try:
+                    db.execute("DROP INDEX IF EXISTS public.uq_spools_qr_id")
+                except Exception:
+                    pass
+                db.write(f"UPDATE spools SET qr_id = NULL WHERE {_qr_scope()}")
+                fresh = db.query(
+                    f"""SELECT {", ".join(f"coalesce({c},'') AS {c}" for c in _SPOOL_KEY)}
+                          FROM spools WHERE {_qr_scope()} GROUP BY {grp}""",
+                    ttl=0,
+                )
+                cond = " AND ".join(f"coalesce({c},'') = :{c}" for c in _SPOOL_KEY)
+                db.execute_many(
+                    f"UPDATE spools SET qr_id = :qc "
+                    f"WHERE {_qr_scope()} AND coalesce(qr_id,'')='' AND {cond}",
+                    [{**{c: row[c] for c in _SPOOL_KEY}, "qc": qr.new_code()}
+                     for _, row in fresh.iterrows()],
+                )
+                st.cache_data.clear()
+                st.success(f"Re-coded {len(fresh)} spool(s). Rebuild and re-print.")
+                st.rerun()
 
     st.divider()
     st.subheader("Print sheet")
@@ -5112,6 +5117,7 @@ GATED_TABS = {
     "Classified report & master database": {"Classified report & master database": "Generate Reports"},
     "QC WCS": {"QC WCS uploads": "QC WCS"},
     "Inventory": {"Inventory": "Inventory"},
+    "QR labels": {"Assign codes & print labels": "QR Labels"},
 }
 _ALWAYS_TABS = [p for p, t in PAGE_PERMS.items()
                 if not t and p not in ("Data admin", "Users")]
