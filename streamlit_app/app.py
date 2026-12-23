@@ -1399,9 +1399,9 @@ def page_overview() -> None:
     st.subheader("Breakdown")
     st.caption("Shop spools only · `spool_done` = every joint welded by the as-of date "
                "(ties to *Total completed spools* above).")
-    t1, t2, t3, t4, t5 = st.tabs(
-        ["By work order", "By batch no", "By area", "By size & material",
-         "Pipe spools by material"])
+    t1, t2, t3, t_ln, t4, t5 = st.tabs(
+        ["By work order", "By batch no", "By area", "By line no",
+         "By size & material", "Pipe spools by material"])
     with t1:
         show_table(breakdown("wo_no", "wo_no"), "progress_by_wo",
                    progress=("fitup_%", "welding_%"), money=_mny)
@@ -1410,6 +1410,9 @@ def page_overview() -> None:
                    progress=("fitup_%", "welding_%"), money=_mny)
     with t3:
         show_table(breakdown("area", "area", delivery=True), "progress_by_area",
+                   progress=("fitup_%", "welding_%"), money=_mny)
+    with t_ln:
+        show_table(breakdown("line_no", "line_no", delivery=True), "progress_by_line",
                    progress=("fitup_%", "welding_%"), money=_mny)
     with t4:
         show_table(breakdown(("joint_size", "material_group"), ("Size", "Material"),
