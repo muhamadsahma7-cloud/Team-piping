@@ -230,6 +230,7 @@ create table if not exists public.user_credentials (
     permission  text not null,
     created_at  timestamptz not null default now()
 );
+-- password hashes and the wrong-password log: created by the app, see db.ensure_login_schema
 
 -- =====================================================================
 -- user_log  (append-only login history)
@@ -386,7 +387,7 @@ alter table public.field_updates     enable row level security;
 -- =====================================================================
 -- First admin (a fresh database has no users). Uncomment, set a real
 -- password, run once, then manage everyone else from the app's
--- "Users & access" page. Passwords are plain text (matching the app).
+-- "Users & access" page. The app hashes the password at the first sign-in.
 -- =====================================================================
 -- insert into public.user_credentials (username, password, permission)
 -- values ('admin', 'CHANGE-ME', 'all')
