@@ -1,0 +1,3 @@
+# shell scripts and CI files must keep Unix line endings (bash on Linux runners)
+*.sh  text eol=lf
+*.yml text eol=lf
