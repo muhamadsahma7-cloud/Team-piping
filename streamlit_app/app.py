@@ -3885,7 +3885,8 @@ def page_scan() -> None:
         + _rows + "</table>",
         unsafe_allow_html=True,
     )
-    _show_drawings(sorted({x for x in js["iso_dwg_no"] if x}))
+    _show_drawings(sorted({x for x in js["iso_dwg_no"] if x}),
+                   sorted({x for x in js["iso_run_no"] if x}))
 
     n = len(js)
     m1, m2, m3, m4 = st.columns(4)
@@ -4816,6 +4817,22 @@ def _norm_key(s: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", str(s).upper())
 
 
+def _iso_parts(name: str) -> list[str]:
+    """The drawings behind an ISO DWG NO. A tie-in joint sits on two, written
+    10"-P75561-A1A1-CS/16"-P75560-A1A1-CS; a plain name is its own only part."""
+    parts = [p.strip() for p in str(name).split("/")]
+    # a slash inside one number (3/4"-...) leaves a stub: not a tie-in
+    return parts if all(len(_norm_key(p)) >= 6 for p in parts) else [str(name)]
+
+
+def _sheets_for(runs: list[str], n_pages: int) -> list[int]:
+    """Sheet numbers (1-based) of an n-page drawing that the ISO RUN NO values
+    name: '1 OF 1/6 OF 6' is sheet 6 of a 6-page file, sheet 1 of a 1-page one."""
+    found = {(int(a), int(b)) for r in runs
+             for a, b in re.findall(r"(\d+)\s*OF\s*(\d+)", str(r).upper())}
+    return sorted(a for a, b in found if b == n_pages and 1 <= a <= n_pages)
+
+
 def _match_iso(filename: str, isos: list[str]) -> str | None:
     """The ISO DWG NO a file name contains (ignoring spaces, dashes, quotes,
     case); the longest wins, so 'P7556' doesn't beat 'P75561'."""
@@ -4835,24 +4852,29 @@ def _dwg_bytes(conn_name: str, dwg_id: int) -> bytes:
 
 
 @st.cache_data(ttl=600, show_spinner="Rendering drawing…")
-def _dwg_images(conn_name: str, dwg_id: int, max_pages: int = 4) -> list[bytes]:
-    """PDF pages as PNGs - phones don't show an embedded PDF, but an image
-    opens full-screen and pinch-zooms. Empty if PyMuPDF isn't installed."""
+def _dwg_images(conn_name: str, dwg_id: int, max_pages: int = 4,
+                runs: tuple[str, ...] = ()) -> list[tuple[int, bytes]]:
+    """PDF pages as (page number, PNG) - phones don't show an embedded PDF, but
+    an image opens full-screen and pinch-zooms. With `runs` (ISO RUN NO), only
+    the sheets they name; the first max_pages when none fits this file.
+    Empty if PyMuPDF isn't installed."""
     try:
         import fitz
     except ImportError:
         return []
     out = []
     with fitz.open(stream=_dwg_bytes(conn_name, dwg_id), filetype="pdf") as doc:
-        for page in list(doc)[:max_pages]:
-            out.append(page.get_pixmap(dpi=150).tobytes("png"))
+        pages = (_sheets_for(list(runs), len(doc))
+                 or range(1, min(len(doc), max_pages) + 1))
+        for n in pages:
+            out.append((n, doc[n - 1].get_pixmap(dpi=150).tobytes("png")))
     return out
 
 
-def _show_drawings(isos: list[str]) -> None:
+def _show_drawings(isos: list[str], runs: list[str] | None = None) -> None:
     """Drawing viewer for the Scan & update page (collapsed - saves phone data)."""
     _ensure_dwg_table(db._conn_name())
-    isos = [i for i in isos if i]
+    isos = sorted({p for i in isos if i for p in [i, *_iso_parts(i)]})
     if not isos:
         return
     d = db.query(
@@ -4866,8 +4888,8 @@ def _show_drawings(isos: list[str]) -> None:
             return
         cn = db._conn_name()
         for _, r in d.iterrows():
-            imgs = _dwg_images(cn, int(r["id"]))
-            for n, png in enumerate(imgs, 1):
+            imgs = _dwg_images(cn, int(r["id"]), runs=tuple(sorted(runs or [])))
+            for n, png in imgs:
                 st.image(png, use_container_width=True,
                          caption=f"{r['filename']} · page {n}"
                                  " — tap ⛶ for full screen, pinch to zoom")
@@ -4888,6 +4910,8 @@ def page_iso_drawings() -> None:
 
     isos = db.query("SELECT DISTINCT iso_dwg_no v FROM spools "
                     "WHERE coalesce(iso_dwg_no,'')<>'' ORDER BY 1", ttl=60)["v"].tolist()
+    # a tie-in name (A/B) shows the drawings of A and B, so list those instead
+    isos = sorted({p for i in isos for p in _iso_parts(i)})
 
     if is_admin:
         with st.form("dwg_upload", clear_on_submit=True):
@@ -4937,7 +4961,7 @@ def page_iso_drawings() -> None:
                           'YYYY-MM-DD HH24:MI') AS uploaded_at, size_bytes
              FROM iso_drawings ORDER BY iso_dwg_no, filename""", ttl=0)
     have = set(meta["iso_dwg_no"])
-    st.subheader(f"Drawings ({len(meta)} files · {len(have)} of {len(isos)} ISOs)")
+    st.subheader(f"Drawings ({len(meta)} files · {len(have & set(isos))} of {len(isos)} ISOs)")
     missing = [i for i in isos if i not in have]
     if missing:
         with st.expander(f"ISOs without a drawing ({len(missing)})"):
@@ -4959,7 +4983,7 @@ def page_iso_drawings() -> None:
                            view.loc[view["id"] == i, ["iso_dwg_no", "filename"]].iloc[0]))
     row = view[view["id"] == sel].iloc[0]
     cn = db._conn_name()
-    for png in _dwg_images(cn, int(sel)):
+    for _, png in _dwg_images(cn, int(sel), max_pages=20):
         st.image(png, use_container_width=True)
     st.download_button(f"⬇ Download {row['filename']}", _dwg_bytes(cn, int(sel)),
                        file_name=row["filename"], mime="application/pdf")
