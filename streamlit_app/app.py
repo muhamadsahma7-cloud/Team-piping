@@ -776,6 +776,50 @@ with st.sidebar:
 # All date columns are clean ISO strings, so substr(d,1,10) <= :asof is a safe compare.
 _ISO = "^[0-9]{4}-[0-9]{2}-[0-9]{2}"
 
+
+# ---- office edit log -------------------------------------------------
+# Every office save (Update progress, QC, delivery, imports, users, ...)
+# appends one row here: who, which page, what, and old -> new where the
+# page has the old value to hand. Append-only - "Reset activity log" on the
+# Activity page clears user_log (sign-ins), never this. QR scans already
+# have their own trail in field_updates, so they're not repeated here.
+@st.cache_resource
+def _ensure_edit_log(conn_name: str) -> bool:
+    for stmt in (
+        """CREATE TABLE IF NOT EXISTS public.edit_log (
+             id bigint generated always as identity primary key,
+             at timestamptz not null default now(),
+             app_user text, page text not null, action text not null,
+             rows_affected integer, detail text)""",
+        "CREATE INDEX IF NOT EXISTS idx_edit_log_at ON public.edit_log (at DESC)",
+        "ALTER TABLE public.edit_log ENABLE ROW LEVEL SECURITY",
+    ):
+        try:
+            db.execute(stmt)
+        except Exception:
+            pass
+    return True
+
+
+def _log_edit(page: str, action: str, detail: str = "", rows: int | None = None) -> None:
+    """Append one office edit to edit_log. Never raises: a logging hiccup
+    must not turn a save that already went through into an error."""
+    try:
+        _ensure_edit_log(db._conn_name())
+        db.execute(
+            """INSERT INTO edit_log (app_user, page, action, rows_affected, detail)
+               VALUES (:u, :p, :a, :n, :d)""",
+            {"u": st.session_state.get("user"), "p": page, "a": action,
+             "n": None if rows is None else int(rows), "d": detail or None},
+        )
+    except Exception:
+        pass
+
+
+def _ekey(p, s_, j=None) -> str:
+    """Short joint/spool label for edit_log details: 'pg 2 · SP-01 · J3'."""
+    return f"pg {p} · {s_}" + (f" · J{j}" if j is not None else "")
+
 # Straight pipe (Spool type) doesn't need fit-up/welding dates to be ready
 # to release. Spool type alone decides (Straight Pipe | Fabricated Spool);
 # blank counts as Fabricated Spool (mirrors reports._is_straight_pipe).
@@ -1565,6 +1609,10 @@ def page_targets() -> None:
                     "scope": scope, "rest": ",".join(map(str, rest)),
                     "holidays": ",".join(sorted(d.isoformat() for d in hol_set)),
                 })
+                _log_edit("Targets & plan", "Save plan",
+                          f"start {plan_start.isoformat()} · target {target_date.isoformat()} · "
+                          f"scope {scope} · rest days {','.join(map(str, rest)) or 'none'} · "
+                          f"{len(hol_set)} holiday(s)")
                 st.cache_data.clear()
                 st.success("Plan saved.")
                 st.rerun()
@@ -2904,7 +2952,11 @@ def _clear_dates_ui(col: str, joints: pd.DataFrame, *, iso: str, line: str,
                      WHERE {where_row}""",
                 [{"i": iso, "l": line, "p": p, "s": s} for p, s in pairs],
             )
-            what = f"irn_date/irn_report_no x{len(pairs)} spool(s)"
+            _old = {(r.iso_run_no, r.dwg_spool_no):
+                    f"{r.irn_date or '∅'} / {r.irn_report_no or '∅'}" for r in has.itertuples()}
+            detail = "; ".join(f"{_ekey(p, s)}: IRN {_old.get((p, s), '?')} → ∅"
+                               for p, s in pairs)
+            n_rows = len(pairs)
         else:
             activity = "Fit-Up" if col == "fitup_date" else "Welding"
             by_sql = ("fitup_by = NULL" if col == "fitup_date"
@@ -2919,12 +2971,12 @@ def _clear_dates_ui(col: str, joints: pd.DataFrame, *, iso: str, line: str,
                         f"AND qr_id IN (SELECT qr_id FROM spools WHERE {where} "
                         "AND qr_id IS NOT NULL)"), {**prm, "a": activity})
                     cx.execute(_t(f"UPDATE spools SET {col} = NULL, {by_sql} WHERE {where}"), prm)
-            what = f"{col} x{len(targets)}"
-        try:
-            db.execute("INSERT INTO user_log (username) VALUES (:u)",
-                       {"u": f"{st.session_state['user']} [clear {what}]"})
-        except Exception:
-            pass
+            _old = {(r.iso_run_no, r.dwg_spool_no, r.joint_no): getattr(r, col)
+                    for r in rows.itertuples()}
+            detail = "; ".join(f"{_ekey(*opts[x])}: {col} {_old.get(opts[x]) or '∅'} → ∅"
+                               for x in targets) + " (scan record removed too)"
+            n_rows = len(targets)
+        _log_edit("Update progress", f"Clear {label}", f"{iso} / line {line} — {detail}", n_rows)
         st.cache_data.clear()
         st.success(f"Cleared the saved {label}.")
         st.rerun()
@@ -3171,12 +3223,10 @@ def page_update() -> None:
                 [{"d": irn_date_in.isoformat(), "r": irn_report.strip(),
                   "i": iso, "l": line, "p": p, "s": s} for p, s in ready],
             )
-            try:
-                db.execute("INSERT INTO user_log (username) VALUES (:u)",
-                           {"u": f"{st.session_state['user']} "
-                                 f"[irn_date/irn_report_no x{len(ready)} spool(s)]"})
-            except Exception:
-                pass
+            _log_edit("Update progress", "Save IRN",
+                      f"{iso} / line {line} — irn_date → {irn_date_in.isoformat()}, "
+                      f"irn_report_no → {irn_report.strip()}: "
+                      + ", ".join(_ekey(p, s) for p, s in ready), len(ready))
             st.cache_data.clear()
             st.success(f"Updated IRN date/report no for {len(ready)} spool(s)."
                        + (f"  {len(blocked)} skipped — not fit-up + welded."
@@ -3244,12 +3294,9 @@ def page_update() -> None:
             [{"d": d.isoformat(), "i": iso, "l": line, "p": p, "s": s, "j": j}
              for p, s, j in rows],
         )
-        try:
-            db.execute("INSERT INTO user_log (username) VALUES (:u)",
-                       {"u": f"{st.session_state['user']} [{col} x{len(rows)} joint(s) "
-                             f"on {len({(p, s) for p, s, _ in rows})} spool(s)]"})
-        except Exception:
-            pass
+        _log_edit("Update progress", f"Save {mode.lower()}",
+                  f"{iso} / line {line} — {col} ∅ → {d.isoformat()}: "
+                  + ", ".join(_ekey(p, s, j) for p, s, j in rows), len(rows))
         st.cache_data.clear()
         st.success(f"Updated {col} for {len(rows)} joint(s) across "
                    f"{len({(p, s) for p, s, _ in rows})} spool(s).")
@@ -3338,11 +3385,13 @@ def page_qc_update() -> None:
     if bad:
         st.warning("Dates must be YYYY-MM-DD — fix: " + ", ".join(bad[:6]))
 
-    # only write cells that actually changed
+    # only write cells that differ from what's SAVED (joints), not from the
+    # grid: "Fill the column" pre-writes the grid, so diffing against it made
+    # a filled-but-untouched date look unchanged and it never saved
     changed = []
     for i in range(len(grid)):
         diff = {c: str(edited.iloc[i][c] or "").strip() for c, _, _ in fields
-                if str(edited.iloc[i][c] or "").strip() != str(grid.iloc[i][c] or "").strip()}
+                if str(edited.iloc[i][c] or "").strip() != str(joints.iloc[i][c] or "").strip()}
         if diff:
             r = joints.iloc[i]
             changed.append((r["iso_run_no"], r["dwg_spool_no"], r["joint_no"], diff))
@@ -3359,12 +3408,14 @@ def page_qc_update() -> None:
                 {**{c: (v or None) for c, v in diff.items()},
                  "i": iso, "l": line, "p": p_, "s": s_, "j": j_},
             )
-        try:
-            db.execute("INSERT INTO user_log (username) VALUES (:u)",
-                       {"u": f"{st.session_state['user']} [QC {group} "
-                             f"x{len(changed)} joint(s)]"})
-        except Exception:
-            pass
+        _old = {(joints.iloc[i]["iso_run_no"], joints.iloc[i]["dwg_spool_no"],
+                 joints.iloc[i]["joint_no"]): joints.iloc[i] for i in range(len(joints))}
+        _log_edit("QC update", f"Save {group.lower()}",
+                  f"{iso} / line {line} — " + "; ".join(
+                      f"{_ekey(p_, s_, j_)}: " + ", ".join(
+                          f"{c} {str(_old[(p_, s_, j_)][c] or '').strip() or '∅'} → {v or '∅'}"
+                          for c, v in diff.items())
+                      for p_, s_, j_, diff in changed), len(changed))
         st.session_state.pop("qc_fill", None)
         st.session_state.pop("qc_grid", None)
         st.cache_data.clear()
@@ -3640,6 +3691,7 @@ def _register_worker_form(*, key: str, fixed_trade: str | None = None,
             st.cache_data.clear()
             if prefill_name_key:
                 st.session_state[prefill_name_key] = nm
+            _log_edit("Field workers", "Register worker", f"{nm} ({trade})", 1)
             _finish("ok", f"Registered {nm} ({trade}). You can enter your name below now.")
         except Exception as e:
             if "uq_field_workers" in str(e) or "duplicate" in str(e).lower():
@@ -3969,6 +4021,7 @@ def page_field_workers() -> None:
                               "Already-registered active workers can still scan.")
         if _off != reg_off:
             db.set_settings({"worker_reg_off": "1" if _off else ""})
+            _log_edit("Field workers", "Registration " + ("disabled" if _off else "enabled"))
             st.rerun()
     if reg_off:
         st.info("Registration is disabled. An admin can switch it back on here.")
@@ -4006,6 +4059,7 @@ def page_field_workers() -> None:
                         help=(f"Locked — {lock_left} min left" if lock_left
                               else "Not locked")):
             _pin_clear(int(sel["id"]))
+            _log_edit("Field workers", "Unlock PIN", pick, 1)
             st.toast(f"Unlocked {sel['name']}.")
             st.rerun()
         if lock_left:
@@ -4014,12 +4068,15 @@ def page_field_workers() -> None:
         if cc[1].button("Toggle active", use_container_width=True):
             db.execute("UPDATE field_workers SET active = NOT active WHERE id = :i",
                        {"i": int(sel["id"])})
+            _log_edit("Field workers", "Toggle active",
+                      f"{pick}: active {bool(sel['active'])} → {not bool(sel['active'])}", 1)
             st.cache_data.clear()
             st.rerun()
         if cc[2].button("🗑 Delete", use_container_width=True):
             try:
                 db.execute("DELETE FROM field_workers WHERE id = :i",
                            {"i": int(sel["id"])})
+                _log_edit("Field workers", "Delete worker", pick, 1)
                 st.cache_data.clear()
                 st.rerun()
             except Exception:
@@ -4068,6 +4125,7 @@ def page_qr_labels() -> None:
         st.caption(f"Will use: `{base}`")
     if is_admin and base and base != saved_url and st.button("Save app URL"):
         db.set_settings({"app_url": base})
+        _log_edit("QR labels", "Save app URL", f"{saved_url or '∅'} → {base}")
         st.success(f"Saved `{base}`.")
         st.rerun()
     elif is_admin and saved_url and qr.clean_base(saved_url) != saved_url:
@@ -4098,12 +4156,14 @@ def page_qr_labels() -> None:
             cc = st.columns(2)
             if cc[0].button("Enable / regenerate token", type="primary"):
                 db.set_settings({"kiosk_token": qr.new_code(16), "kiosk_user": ku})
+                _log_edit("QR labels", "Kiosk enabled / token regenerated", f"sign in as {ku}")
                 st.cache_data.clear()
                 st.success("Kiosk enabled. Re-build and re-print the label sheet.")
                 st.rerun()
             if settings.get("kiosk_token"):
                 if cc[1].button("Disable kiosk"):
                     db.set_settings({"kiosk_token": "", "kiosk_user": ""})
+                    _log_edit("QR labels", "Kiosk disabled")
                     st.cache_data.clear()
                     st.success("Kiosk disabled. Labels now open the login screen.")
                     st.rerun()
@@ -4173,6 +4233,9 @@ def page_qr_labels() -> None:
                              "Supabase, then try again.")
                     return
                 raise
+        _log_edit("QR labels", "Assign / top-up codes",
+                  f"{len(groups)} new spool code(s), {filled} joint(s) topped up",
+                  len(groups) + filled)
         st.cache_data.clear()
         st.success(f"Coded {len(groups)} new spool(s)"
                    + (f", topped up {filled} joint(s)." if filled else "."))
@@ -4202,6 +4265,8 @@ def page_qr_labels() -> None:
                     [{**{c: row[c] for c in _SPOOL_KEY}, "qc": qr.new_code()}
                      for _, row in fresh.iterrows()],
                 )
+                _log_edit("QR labels", "Wipe & re-code all spools",
+                          f"{len(fresh)} spool(s) given fresh codes", len(fresh))
                 st.cache_data.clear()
                 st.success(f"Re-coded {len(fresh)} spool(s). Rebuild and re-print.")
                 st.rerun()
@@ -4412,12 +4477,10 @@ def _delivery_worklist(kind: str) -> None:
                   "l": r.line_no, "p": r.page_no, "s": r.dwg_spool_no}
                  for r in picked.itertuples()],
             )
-            try:
-                db.execute("INSERT INTO user_log (username) VALUES (:u)",
-                           {"u": f"{st.session_state['user']} [{kind} DO {do_no.strip()} "
-                                 f"x{len(picked)}]"})
-            except Exception:
-                pass
+            _log_edit("Delivery", f"Record {verb}",
+                      f"{do_col} → {do_no.strip()}, {dt_col} → {d.isoformat()}: " + "; ".join(
+                          f"{r.iso_dwg_no} / line {r.line_no} / {_ekey(r.page_no, r.dwg_spool_no)}"
+                          for r in picked.itertuples()), len(picked))
             st.cache_data.clear()
             # Disarm before the rerun. "Tick all", the DO box and Confirm are
             # all keyed, so they'd otherwise come back still set - the next
@@ -4593,6 +4656,8 @@ def page_qc_wcs() -> None:
                     )
                     ok += 1
                 if ok:
+                    _log_edit("QC WCS", "Upload", f"{ok} file(s)"
+                              + (f" · note: {note.strip()}" if note.strip() else ""), ok)
                     st.cache_data.clear()
                     st.success(f"Uploaded {ok} file(s) — time-stamped "
                                f"{pd.Timestamp.now(tz='Asia/Kuala_Lumpur'):%Y-%m-%d %H:%M} MYT.")
@@ -4642,6 +4707,7 @@ def page_qc_wcs() -> None:
                f"{int(row['size_bytes'] / 1024):,} KB")
     if can_upload and st.button(f"🗑  Delete  {row['filename']}"):
         db.execute("DELETE FROM qc_wcs_docs WHERE id = :i", {"i": int(sel)})
+        _log_edit("QC WCS", "Delete document", str(row["filename"]), 1)
         st.cache_data.clear()
         st.success(f"Deleted {row['filename']}.")
         st.rerun()
@@ -4784,6 +4850,8 @@ def page_iso_drawings() -> None:
                       "ub": st.session_state.get("user")}),
                 ])
                 ok.append(f"{f.name} → {iso}")
+            if ok:
+                _log_edit("ISO drawings", "Upload", "; ".join(ok), len(ok))
             st.cache_data.clear()
             if ok:
                 st.success("Uploaded:\n\n" + "\n\n".join(ok))
@@ -4826,6 +4894,7 @@ def page_iso_drawings() -> None:
                        file_name=row["filename"], mime="application/pdf")
     if is_admin and st.button(f"🗑 Delete {row['filename']}"):
         db.execute("DELETE FROM iso_drawings WHERE id = :i", {"i": int(sel)})
+        _log_edit("ISO drawings", "Delete drawing", f"{row['iso_dwg_no']} · {row['filename']}", 1)
         st.cache_data.clear()
         st.rerun()
 
@@ -5019,14 +5088,8 @@ def _material_import_ui(*, table: str, template_fn, parse_fn, upsert_fn,
                          else "Replace failed — **nothing was changed.** "
                               f"({type(exc).__name__})")
                 return
-            try:
-                db.execute(
-                    "INSERT INTO user_log (username) VALUES (:u)",
-                    {"u": f"{st.session_state.get('user')} "
-                          f"[{table} import {len(clean)} rows, replace]"},
-                )
-            except Exception:
-                pass
+            _log_edit("Inventory", f"Replace {table} from Excel",
+                      f"{live_n:,} row(s) → {len(clean):,} row(s)", len(clean))
             st.cache_data.clear()
             st.success(f"Replaced {table} with {len(clean):,} row(s).")
             st.rerun()
@@ -5034,14 +5097,8 @@ def _material_import_ui(*, table: str, template_fn, parse_fn, upsert_fn,
         if st.button(f"🔀 Merge into {table}", type="primary", disabled=clean.empty,
                     key=f"{upload_key}_merge"):
             updated, inserted = upsert_fn(clean)
-            try:
-                db.execute(
-                    "INSERT INTO user_log (username) VALUES (:u)",
-                    {"u": f"{st.session_state.get('user')} [{table} import "
-                          f"{updated} updated, {inserted} added]"},
-                )
-            except Exception:
-                pass
+            _log_edit("Inventory", f"Merge Excel into {table}",
+                      f"{updated} updated, {inserted} added", updated + inserted)
             st.cache_data.clear()
             st.success(f"Updated {updated:,} item(s), added {inserted:,} new.")
             st.rerun()
@@ -5276,6 +5333,9 @@ def page_users() -> None:
                      SET password = EXCLUDED.password, permission = EXCLUDED.permission""",
                 {"u": uname_v, "p": final_pw, "perm": perm},
             )
+            _log_edit("Users", "Edit user" if editing else "Add user",
+                      f"{uname_v}: access " + (f"{cur_perm or '∅'} → " if editing else "")
+                      + perm + ("; password changed" if editing and pw.strip() else ""), 1)
             st.cache_data.clear()
             st.success(f"Saved '{uname_v}' — access: {_perm_to_areas(perm)}"
                        + ("" if pw.strip() or not editing else " (password unchanged)"))
@@ -5287,6 +5347,7 @@ def page_users() -> None:
                                    if u != st.session_state["user"]])
     if d2.button("🗑 Delete", disabled=not victim):
         db.execute("DELETE FROM user_credentials WHERE username = :u", {"u": victim})
+        _log_edit("Users", "Delete user", victim, 1)
         st.cache_data.clear()
         st.success(f"Deleted '{victim}'.")
         st.rerun()
@@ -5307,7 +5368,52 @@ def page_activity() -> None:
     if st.session_state.get("permission") != "all":
         st.warning("Admin only (needs the 'all' permission).")
         return
+    t_edit, t_sign = st.tabs(["Edit log", "Sign-ins & older activity"])
+    with t_edit:
+        _edit_log_view()
+    with t_sign:
+        _signin_log_view()
 
+
+def _edit_log_view() -> None:
+    _ensure_edit_log(db._conn_name())
+    st.caption("Every office save: who, which page, what changed (old → new where "
+               "known). It can't be cleared from the app. QR scans are listed under "
+               "each spool's scan history instead.")
+    f = st.columns([1, 1, 1, 2])
+    since = f[0].date_input("Since", value=_today() - timedelta(days=30),
+                            max_value=_today(), format="YYYY-MM-DD", key="el_since")
+    df = db.query(
+        """SELECT id,
+                  to_char(at AT TIME ZONE 'Asia/Kuala_Lumpur',
+                          'YYYY-MM-DD HH24:MI:SS') AS "when (MYT)",
+                  coalesce(app_user,'?') AS "user", page, action,
+                  rows_affected AS "rows", coalesce(detail,'') AS detail
+             FROM edit_log
+            WHERE at >= CAST(:s AS date)::timestamp AT TIME ZONE 'Asia/Kuala_Lumpur'
+            ORDER BY id DESC LIMIT 5000""",
+        {"s": since.isoformat()}, ttl=0,
+    )
+    if df.empty:
+        st.info("No edits recorded in this period.")
+        return
+    df["rows"] = pd.to_numeric(df["rows"], errors="coerce").astype("Int64")   # 1, not 1.0
+    fu = f[1].multiselect("User", sorted(df["user"].unique()), key="el_user")
+    fp = f[2].multiselect("Page", sorted(df["page"].unique()), key="el_page")
+    q = f[3].text_input("Search details (ISO, spool, DO no, …)", key="el_q")
+    v = df
+    if fu:
+        v = v[v["user"].isin(fu)]
+    if fp:
+        v = v[v["page"].isin(fp)]
+    if q.strip():
+        v = v[v["detail"].str.contains(q.strip(), case=False, regex=False)
+              | v["action"].str.contains(q.strip(), case=False, regex=False)]
+    st.write(f"**{len(v):,}** edit(s)")
+    show_table(v.drop(columns=["id"]), "edit_log", dp2=False)
+
+
+def _signin_log_view() -> None:
     df = db.query(
         """SELECT id, username AS raw,
                   to_char(login_time AT TIME ZONE 'Asia/Kuala_Lumpur',
@@ -5357,7 +5463,7 @@ def page_activity() -> None:
         total_n = int(db.query("SELECT count(*) n FROM user_log", ttl=0).iloc[0]["n"])
         st.caption(f"`user_log` currently holds **{total_n:,}** row(s). This only "
                    "clears the sign-in/activity history — it doesn't touch spools, "
-                   "manpower, or anything else.")
+                   "manpower, or anything else, and the **Edit log** tab is kept.")
         mode = st.radio("What to clear", ["Everything", "Older than a date"],
                         horizontal=True, key="act_reset_mode")
         cutoff = None
@@ -5382,14 +5488,9 @@ def page_activity() -> None:
             else:
                 db.execute("DELETE FROM user_log WHERE login_time < :c",
                           {"c": cutoff.isoformat()})
-            try:
-                db.execute(
-                    "INSERT INTO user_log (username) VALUES (:u)",
-                    {"u": f"{st.session_state['user']} [reset activity log, "
-                          f"deleted {n_to_del}]"},
-                )
-            except Exception:
-                pass
+            _log_edit("Activity", "Reset sign-in log",
+                      "everything" if cutoff is None else f"before {cutoff.isoformat()}",
+                      n_to_del)
             st.cache_data.clear()
             st.success(f"Deleted {n_to_del:,} row(s).")
             st.rerun()
@@ -5439,6 +5540,8 @@ def page_admin() -> None:
     eng = db.engine()
     from sqlalchemy import text as _t
 
+    _ensure_edit_log(db._conn_name())           # edit_log goes in the backup workbook
+
     # ---------------- backup ----------------
     st.subheader("Backup")
     live = db.query("SELECT count(*) c FROM spools", ttl=0).iloc[0]["c"]
@@ -5452,12 +5555,13 @@ def page_admin() -> None:
                 cx.execute(_t(f'CREATE TABLE public."{name}" AS SELECT * FROM public.spools'))
                 # a full copy of spools - keep it off the public REST API
                 cx.execute(_t(f'ALTER TABLE public."{name}" ENABLE ROW LEVEL SECURITY'))
+            _log_edit("Data admin", "Create snapshot", name, int(live))
             st.success(f"Created snapshot table `{name}`.")
     with c2:
         tables = {
             t: db.query(f"SELECT * FROM {t}", ttl=0)
             for t in ["spools", "manpower_reports", "bom", "inventory",
-                      "user_credentials", "user_log", "user_sessions"]
+                      "user_credentials", "user_log", "user_sessions", "edit_log"]
         }
         st.download_button(
             "⬇ Full backup workbook (.xlsx)",
@@ -5497,11 +5601,14 @@ def page_admin() -> None:
                          else "Restore failed — **nothing was changed.** "
                               f"({type(exc).__name__})")
             else:
+                _log_edit("Data admin", "Restore snapshot into spools",
+                          f"{pick}: spools {int(live):,} → {int(n):,} row(s)", int(n))
                 st.cache_data.clear()
                 st.success(f"Restored {n:,} rows from `{pick}`.")
         if cc2.button(f"🗑 Drop `{pick}`"):
             with eng.begin() as cx:
                 cx.execute(_t(f'DROP TABLE public."{pick}"'))
+            _log_edit("Data admin", "Drop snapshot", f"{pick} ({int(n):,} rows)")
             st.success(f"Dropped `{pick}`.")
             st.rerun()
 
@@ -5548,6 +5655,8 @@ def page_admin() -> None:
                             "AND iso_run_no=:p AND dwg_spool_no=:s",
                             {"t": sp_choice, "i": sp_iso, "l": sp_line, "p": sp_page, "s": sp_spool},
                         )
+                        _log_edit("Data admin", "Set spool type",
+                                  f"{sp_iso} / line {sp_line} / {_ekey(sp_page, sp_spool)} → {sp_choice}")
                         st.cache_data.clear()
                         _classify_payload.clear()
                         st.success(f"Set {sp_spool} to {sp_choice}.")
@@ -5621,11 +5730,11 @@ def page_admin() -> None:
                          else "Import failed — **nothing was changed.** "
                               f"({type(exc).__name__})")
                 return
-            try:
-                db.execute("INSERT INTO user_log (username) VALUES (:u)",
-                           {"u": f"{st.session_state['user']} [excel import {len(clean)} rows]"})
-            except Exception:
-                pass
+            _log_edit("Data admin", "Replace spools from Excel",
+                      f"spools {int(live):,} → {len(clean):,} row(s)"
+                      + (f"; snapshot {sname}" if auto_snap else "; no snapshot")
+                      + f"; {relinked:,} QR code(s) re-linked, {names_kept:,} name(s) kept",
+                      len(clean))
             st.cache_data.clear()
             st.success(f"Imported {len(clean):,} rows into spools"
                        + (f"; snapshot `{sname}` kept." if auto_snap else ".")
@@ -5648,6 +5757,13 @@ def page_manpower() -> None:
             fi = c[2].number_input("Total fitters", min_value=0, step=1, value=0)
             saved = st.form_submit_button("Save", type="primary")
         if saved:
+            _prev = db.query("SELECT total_welders, total_fitters FROM manpower_reports "
+                             "WHERE date = :d", {"d": d.isoformat()}, ttl=0)
+            _log_edit("Manpower", "Save day", f"{d.isoformat()}: welders "
+                      + (f"{int(_prev.iloc[0]['total_welders'])} → " if not _prev.empty else "")
+                      + f"{int(w)}, fitters "
+                      + (f"{int(_prev.iloc[0]['total_fitters'])} → " if not _prev.empty else "")
+                      + f"{int(fi)}", 1)
             db.execute(
                 """INSERT INTO manpower_reports (date, total_welders, total_fitters)
                    VALUES (:d, :w, :f)
@@ -5681,6 +5797,7 @@ def page_manpower() -> None:
         target = c1.selectbox("Delete a record", df["date"].tolist())
         if c2.button("🗑 Delete", disabled=not target):
             db.execute("DELETE FROM manpower_reports WHERE date = :d", {"d": target})
+            _log_edit("Manpower", "Delete day", str(target), 1)
             st.cache_data.clear()
             st.success(f"Deleted {target}.")
             st.rerun()
@@ -5707,6 +5824,7 @@ def page_manpower() -> None:
                     {"d": cdate.isoformat(), "c": ccat, "n": cnote.strip(),
                      "u": st.session_state.get("user")},
                 )
+                _log_edit("Manpower", "Add concern", f"{cdate.isoformat()} · {ccat} · {cnote.strip()}", 1)
                 st.cache_data.clear()
                 st.success(f"Logged a {ccat.lower()} concern for {cdate.isoformat()}.")
                 st.rerun()
@@ -5731,6 +5849,7 @@ def page_manpower() -> None:
                                    key="concern_del_pick")
             if c2.button("🗑 Delete", key="concern_del_btn", disabled=not ids):
                 db.execute("DELETE FROM daily_concerns WHERE id = :i", {"i": pick_id})
+                _log_edit("Manpower", "Delete concern", label_of.get(pick_id, str(pick_id)), 1)
                 st.cache_data.clear()
                 st.success("Deleted.")
                 st.rerun()

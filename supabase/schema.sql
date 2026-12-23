@@ -242,6 +242,22 @@ create table if not exists public.user_log (
 create index if not exists idx_user_log_username on public.user_log (username);
 
 -- =====================================================================
+-- edit_log  (append-only office edit trail: who / page / what, old -> new;
+--            the app also creates it itself on first use)
+-- =====================================================================
+create table if not exists public.edit_log (
+    id            bigint generated always as identity primary key,
+    at            timestamptz not null default now(),
+    app_user      text,
+    page          text not null,
+    action        text not null,
+    rows_affected integer,
+    detail        text
+);
+create index if not exists idx_edit_log_at on public.edit_log (at desc);
+alter table public.edit_log enable row level security;
+
+-- =====================================================================
 -- user_sessions
 -- =====================================================================
 create table if not exists public.user_sessions (
