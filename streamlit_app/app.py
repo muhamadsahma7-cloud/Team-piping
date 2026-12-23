@@ -3438,6 +3438,31 @@ def page_qc_update() -> None:
 #   * a per-joint guarded UPDATE + UNIQUE(qr_id, joint_no, activity) on
 #     field_updates make a repeat a no-op ("cannot double entry").
 # =====================================================================
+def _qr_schema_ready() -> bool:
+    """Everything _ensure_qr_schema makes is already there."""
+    try:
+        return bool(db.query(
+            """SELECT (SELECT count(*) FROM information_schema.columns
+                        WHERE table_schema='public' AND table_name='spools'
+                          AND column_name IN ('qr_id','fitup_by','welding_by','welder_no',
+                                              'fitup_insp_by','welding_insp_by')) = 6
+                  AND (SELECT count(*) FROM information_schema.columns
+                        WHERE table_schema='public' AND table_name='field_updates'
+                          AND column_name IN ('qr_id','joint_no')) = 2
+                  AND (SELECT count(*) FROM pg_class
+                        WHERE relnamespace = 'public'::regnamespace AND relrowsecurity
+                          AND relname IN ('field_workers','field_updates','field_pin_fails')) = 3
+                  AND (SELECT count(*) FROM pg_indexes WHERE schemaname='public'
+                          AND indexname IN ('idx_spools_qr_id','uq_field_workers_name_trade',
+                              'uq_field_updates_joint_activity','idx_field_pin_fails_worker')) = 4
+                  AND EXISTS (SELECT 1 FROM pg_constraint
+                        WHERE conname = 'field_updates_activity_check'
+                          AND position('Welding inspection' in pg_get_constraintdef(oid)) > 0)
+                  AS ok""", ttl=0).iloc[0]["ok"])
+    except Exception:
+        return False
+
+
 @st.cache_resource
 def _ensure_qr_schema(conn_name: str) -> bool:
     """Idempotent DDL so the QR feature works even if supabase/qr_feature.sql
@@ -3445,6 +3470,11 @@ def _ensure_qr_schema(conn_name: str) -> bool:
     the cache key, else a multi-project deployment only ever provisions
     whichever database happened to be connected first). Safe to fail
     silently."""
+    # On a database that's already set up there is nothing to do - and the
+    # ALTER TABLEs below would wait for every open reader of spools, hanging
+    # this page and everyone queued behind it after each app restart.
+    if _qr_schema_ready():
+        return True
     stmts = [
         "ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS qr_id text",
         "ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS fitup_by text",
@@ -3551,7 +3581,9 @@ def _ensure_spool_type(conn_name: str) -> bool:
     deployment only ever provisions whichever database happened to be
     connected first)."""
     try:
-        db.execute("ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS spool_type text")
+        if db.query("SELECT 1 FROM information_schema.columns WHERE table_schema='public' "
+                    "AND table_name='spools' AND column_name='spool_type'", ttl=0).empty:
+            db.execute("ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS spool_type text")
     except Exception:
         pass
     return True
