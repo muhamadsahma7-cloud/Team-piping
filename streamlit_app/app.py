@@ -407,15 +407,11 @@ def login_gate() -> None:
         if _projs:
             st.session_state["conn_name"] = _projs[proj]
             st.session_state["project"] = proj
-        lock_left = db.login_lock_left(u.strip())
-        perm = None if lock_left else db.check_login(u.strip(), p)
+        perm = db.check_login(u.strip(), p)
         if perm is None:
-            if not lock_left:
-                lock_left = db.login_lock_left(u.strip())   # that try may have locked it
             st.session_state.pop("conn_name", None)
             st.session_state.pop("project", None)
-            st.error(f"Too many wrong passwords. Try again in {lock_left} minute(s)."
-                     if lock_left else "Invalid username or password.")
+            st.error("Invalid username or password.")
         else:
             # no st.cache_data.clear() here: that cache is shared by every
             # session, and all cached reads are keyed by project connection
@@ -5281,11 +5277,14 @@ def page_users() -> None:
                "grant sees the Scan & update tab and nothing else.")
 
     users = db.query(
-        "SELECT username, permission FROM user_credentials ORDER BY username",
+        "SELECT username, password, permission FROM user_credentials ORDER BY username",
         ttl=0,
     )
+    show_pw = st.checkbox("Show passwords", value=False)
     disp = users.assign(access=users["permission"].map(_perm_to_areas))
-    st.dataframe(disp[["username", "access", "permission"]],
+    if not show_pw:
+        disp["password"] = "••••••"
+    st.dataframe(disp[["username", "password", "access", "permission"]],
                  use_container_width=True, hide_index=True)
 
     st.subheader("Add / edit a user's access")
@@ -5320,20 +5319,20 @@ def page_users() -> None:
 
     if saved:
         uname_v = (pick if editing else uname).strip()
-        new_pw = pw.strip()
+        final_pw = pw.strip() or (row["password"] if editing else "")
         if not uname_v:
             st.error("Username is required.")
-        elif not new_pw and not editing:
+        elif not final_pw:
             st.error("Password is required for a new user.")
-        elif new_pw and (len(new_pw) < db.PW_MIN_LEN or new_pw.isdigit()):
-            st.error(f"Use at least {db.PW_MIN_LEN} characters, not numbers only.")
         else:
             perm = "all" if full else (",".join(chosen) if chosen else "view-only")
-            if new_pw:
-                db.set_password(uname_v, new_pw, perm)
-            else:                                  # access only, password untouched
-                db.execute("UPDATE user_credentials SET permission = :perm WHERE username = :u",
-                           {"u": uname_v, "perm": perm})
+            db.execute(
+                """INSERT INTO user_credentials (username, password, permission)
+                   VALUES (:u, :p, :perm)
+                   ON CONFLICT (username) DO UPDATE
+                     SET password = EXCLUDED.password, permission = EXCLUDED.permission""",
+                {"u": uname_v, "p": final_pw, "perm": perm},
+            )
             _log_edit("Users", "Edit user" if editing else "Add user",
                       f"{uname_v}: access " + (f"{cur_perm or '∅'} → " if editing else "")
                       + perm + ("; password changed" if editing and pw.strip() else ""), 1)
@@ -5347,14 +5346,14 @@ def page_users() -> None:
     victim = d1.selectbox("User", [u for u in users["username"]
                                    if u != st.session_state["user"]])
     if d2.button("🗑 Delete", disabled=not victim):
-        db.delete_user(victim)
+        db.execute("DELETE FROM user_credentials WHERE username = :u", {"u": victim})
         _log_edit("Users", "Delete user", victim, 1)
         st.cache_data.clear()
         st.success(f"Deleted '{victim}'.")
         st.rerun()
 
-    st.caption("Passwords can't be shown. If a user forgets theirs, set a new one "
-               "above. Changes take effect at the user's next sign-in.")
+    st.caption("Note: passwords are stored in plain text (same as the desktop app). "
+               "Changes take effect at the user's next sign-in.")
 
 
 def _split_activity(raw: str) -> tuple[str, str]:
@@ -5526,37 +5525,6 @@ def _empty_table(cx, table: str = "spools") -> None:
     cx.execute(_t(f"DELETE FROM public.{table}"))
 
 
-# What the shop saves in the app day to day. An Excel import replaces every
-# row, so a file exported before those saves would silently blank them.
-_PROGRESS_COLS = (
-    "fitup_date", "welding_date", "fitup_inspection_date", "welding_inspection_date",
-    "irn_date", "irn_report_no", "delivery_date", "delivery_order_no",
-    "site_delivery_date", "site_do_no", "heat_no_1", "heat_no_2",
-    "root_welder_no", "capping_welder_no", "welder_no", "fitup_insp_by", "welding_insp_by",
-)
-_JOINT_KEY = ("iso_dwg_no", "line_no", "iso_run_no", "dwg_spool_no", "joint_no")
-
-
-def _import_losses(live: pd.DataFrame, new: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(blanked, gone): saved values the file has no value for, one row per
-    joint and column; and joints with a fit-up / welding date that are not in
-    the file at all (renamed or removed), which can't be carried over."""
-    norm = lambda d, c: (d[c] if c in d.columns else pd.Series("", index=d.index)
-                         ).fillna("").astype(str).str.strip()
-    key = lambda d: pd.Series(list(zip(*(norm(d, c) for c in _JOINT_KEY))),
-                              index=d.index, dtype=object)
-    lk, nk = key(live), key(new)
-    cols = [c for c in _PROGRESS_COLS if c in live.columns]
-    have = {c: dict(zip(nk, norm(new, c))) for c in cols}
-    known = set(nk)
-    blanked = [(*k, c, v) for c in cols for k, v in zip(lk, norm(live, c))
-               if v and k in known and not have[c].get(k)]
-    dated = (norm(live, "fitup_date") != "") | (norm(live, "welding_date") != "")
-    gone = [k for k, d in zip(lk, dated) if d and k not in known]
-    return (pd.DataFrame(blanked, columns=[*_JOINT_KEY, "column", "saved value"]),
-            pd.DataFrame(gone, columns=list(_JOINT_KEY)))
-
-
 _BUSY_MSG = ("Couldn't replace the spools table — it was busy (someone was saving "
              "to it at the same moment). **Nothing was changed.** Try again in a minute.")
 
@@ -5593,11 +5561,8 @@ def page_admin() -> None:
         tables = {
             t: db.query(f"SELECT * FROM {t}", ttl=0)
             for t in ["spools", "manpower_reports", "bom", "inventory",
-                      "user_log", "user_sessions", "edit_log"]
+                      "user_credentials", "user_log", "user_sessions", "edit_log"]
         }
-        # users and their access, never the password column
-        tables["user_credentials"] = db.query(
-            "SELECT username, permission, created_at FROM user_credentials", ttl=0)
         st.download_button(
             "⬇ Full backup workbook (.xlsx)",
             data=reports.build_full_backup_xlsx(tables),
@@ -5712,21 +5677,6 @@ def page_admin() -> None:
             st.warning(f"Headers not found (those columns import as blank): {', '.join(missing)}")
         st.dataframe(clean.head(20), use_container_width=True, hide_index=True)
 
-        blanked, gone = _import_losses(db.query("SELECT * FROM spools", ttl=0), clean)
-        keep_saved = True
-        if not blanked.empty:
-            st.warning(f"**{len(blanked):,}** value(s) saved in the app are blank in this file "
-                       "- it was probably exported before they were entered.")
-            with st.expander("Show them"):
-                st.dataframe(blanked, use_container_width=True, hide_index=True)
-            keep_saved = st.checkbox("Keep the values saved in the app where this file is "
-                                     "blank (recommended)", value=True)
-        if not gone.empty:
-            st.warning(f"**{len(gone):,}** joint(s) with a fit-up or welding date are not in "
-                       "this file, so their dates will be removed. Check for a renamed "
-                       "joint or spool number.")
-            st.dataframe(gone, use_container_width=True, hide_index=True)
-
         auto_snap = st.checkbox("Take an in-database snapshot first", value=True)
         confirm = st.checkbox(
             f"I understand this DELETES all {live:,} current rows and replaces them "
@@ -5737,7 +5687,7 @@ def page_admin() -> None:
                 "SELECT 1 FROM information_schema.columns WHERE table_schema='public' "
                 "AND table_name='spools' AND column_name='qr_id'", ttl=0,
             ).empty
-            relinked = names_kept = saved_kept = 0
+            relinked = names_kept = 0
             try:
               with eng.begin() as cx:
                 if auto_snap:
@@ -5760,28 +5710,9 @@ def page_admin() -> None:
                         "FROM public.spools "
                         "WHERE coalesce(fitup_by,'')<>'' OR coalesce(welding_by,'')<>''"
                     ))
-                if keep_saved:
-                    cx.execute(_t(
-                        "CREATE TEMP TABLE _prog_keep ON COMMIT DROP AS "
-                        f"SELECT DISTINCT ON ({', '.join(_jk)}) {', '.join(_jk)}, "
-                        f"{', '.join(_PROGRESS_COLS)} FROM public.spools "
-                        f"ORDER BY {', '.join(_jk)}, welding_date DESC NULLS LAST"
-                    ))
                 _empty_table(cx)
                 clean.to_sql("spools", cx, if_exists="append", index=False,
                              chunksize=1000, method="multi")
-                if keep_saved:
-                    _mk = " AND ".join(
-                        f"coalesce(trim(s.{c}),'') = coalesce(trim(k.{c}),'')" for c in _jk)
-                    _set = ", ".join(
-                        f"{c} = coalesce(nullif(trim(s.{c}),''), k.{c})" for c in _PROGRESS_COLS)
-                    _any = " OR ".join(
-                        f"(coalesce(trim(s.{c}),'') = '' AND coalesce(trim(k.{c}),'') <> '')"
-                        for c in _PROGRESS_COLS)
-                    saved_kept = cx.execute(_t(
-                        f"UPDATE public.spools s SET {_set} "
-                        f"FROM _prog_keep k WHERE {_mk} AND ({_any})"
-                    )).rowcount
                 if has_qr:
                     _m = " AND ".join(
                         f"coalesce(s.{c},'') = coalesce(k.{c},'')" for c in _kk)
@@ -5804,15 +5735,13 @@ def page_admin() -> None:
             _log_edit("Data admin", "Replace spools from Excel",
                       f"spools {int(live):,} → {len(clean):,} row(s)"
                       + (f"; snapshot {sname}" if auto_snap else "; no snapshot")
-                      + f"; {relinked:,} QR code(s) re-linked, {names_kept:,} name(s) kept"
-                      + f", {saved_kept:,} joint(s) kept saved values",
+                      + f"; {relinked:,} QR code(s) re-linked, {names_kept:,} name(s) kept",
                       len(clean))
             st.cache_data.clear()
             st.success(f"Imported {len(clean):,} rows into spools"
                        + (f"; snapshot `{sname}` kept." if auto_snap else ".")
                        + (f" Re-linked {relinked:,} QR code(s)." if relinked else "")
-                       + (f" Kept {names_kept:,} fitter/welder name(s)." if names_kept else "")
-                       + (f" Kept saved dates on {saved_kept:,} joint(s)." if saved_kept else ""))
+                       + (f" Kept {names_kept:,} fitter/welder name(s)." if names_kept else ""))
 
 
 def page_manpower() -> None:
