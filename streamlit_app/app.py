@@ -2413,8 +2413,9 @@ def page_weekly() -> None:
     wo_df = _period_group(s, e, "wo_no", "WO no")
     batch_df = _period_group(s, e, "batch_no", "Batch no")
     area_df = _period_group(s, e, "area", "Area")
-    t1, t2, t3 = st.tabs(["By work order", "By batch", "By area"])
-    for tab, df_g in ((t1, wo_df), (t2, batch_df), (t3, area_df)):
+    line_df = _period_group(s, e, "line_no", "Line no")
+    t1, t2, t3, t4 = st.tabs(["By work order", "By batch", "By area", "By line no"])
+    for tab, df_g in ((t1, wo_df), (t2, batch_df), (t3, area_df), (t4, line_df)):
         with tab:
             if df_g.empty:
                 st.caption("No activity this week.")
@@ -2474,7 +2475,7 @@ def page_weekly() -> None:
     st.download_button(
         "⬇ Weekly report (.xlsx)",
         data=reports.build_weekly_report_xlsx(label, key_rows, dv, wo_df, batch_df, area_df,
-                                              concern_df),
+                                              concern_df, line=line_df),
         file_name=f"weekly_report_{wk_start.isoformat()}_{reports.stamp()}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",

@@ -435,6 +435,7 @@ def build_weekly_report_xlsx(
     *,
     title: str = "WEEKLY REPORT",
     daily_sheet: str = "Daily",
+    line: pd.DataFrame | None = None,
 ) -> bytes:
     """Weekly/Monthly report workbook: Key figures + Daily + By work
     order/batch/area + Areas of concern. title distinguishes the two on
@@ -460,7 +461,7 @@ def build_weekly_report_xlsx(
     idx = 1
     for sheet, dfr in ((daily_sheet, daily), ("By work order", wo),
                        ("By batch", batch), ("By area", area),
-                       ("Areas of concern", concerns)):
+                       ("By line no", line), ("Areas of concern", concerns)):
         if dfr is not None and not dfr.empty:
             _write_report_sheet(wb, sheet, f"{sheet.upper()}  —  {label}", gen, dfr, index=idx)
             idx += 1
