@@ -413,7 +413,8 @@ def login_gate() -> None:
             st.session_state.pop("project", None)
             st.error("Invalid username or password.")
         else:
-            st.cache_data.clear()          # drop any prior project's cached data
+            # no st.cache_data.clear() here: that cache is shared by every
+            # session, and all cached reads are keyed by project connection
             st.session_state["user"] = u.strip()
             st.session_state["permission"] = perm
             st.session_state["just_logged_in"] = True
@@ -731,14 +732,13 @@ def can_see(page: str, perm: str) -> bool:
 IDLE_LIMIT_S = 1800   # auto sign-out after 30 min with no interaction
 
 
-@st.fragment(run_every="1s")
+@st.fragment(run_every="15s")   # was 1 s: a rerun per second per open tab
 def sidebar_clock() -> None:
     la = st.session_state.get("last_active")
     if la is not None:
         idle = time.time() - la
         if idle >= IDLE_LIMIT_S:
-            st.cache_data.clear()
-            st.session_state.clear()
+            st.session_state.clear()       # this session only - not the shared cache
             st.session_state["just_logged_out"] = True
             st.session_state["logout_reason"] = "idle"
             try:
@@ -757,7 +757,7 @@ def sidebar_clock() -> None:
         "font-size:12px;letter-spacing:.04em;color:var(--muted);line-height:1.5;"
         "padding:0 0 2px'>"
         f"{now:%a %d %b}  ·  "
-        f"<span style='font-weight:700;color:var(--accent)'>{now:%H:%M:%S}</span>"
+        f"<span style='font-weight:700;color:var(--accent)'>{now:%H:%M}</span>"
         f" MYT{countdown}</div>",
         unsafe_allow_html=True,
     )
@@ -1784,7 +1784,7 @@ def page_targets() -> None:
             st.line_chart(pd.DataFrame(frame, index=idx))
 
 
-_WO_TOTALS_SQL = f"""
+_WO_TOTALS_SQL = """
 SELECT
   (SELECT coalesce(sum(joint_size),0) FROM spools WHERE shop_field='S')                                   AS total_db,
   (SELECT coalesce(sum(joint_size),0) FROM spools WHERE shop_field='S' AND lower(coalesce(status,''))='issued')      AS issued,
@@ -1970,7 +1970,7 @@ def _daily_breakdown_chart(s_: str, e_: str, *, rotate: bool = False) -> pd.Data
     DataFrame (for the on-screen table and Excel export). Shared by Weekly
     report and Monthly report."""
     daily = db.query(
-        f"""SELECT d::date AS day,
+        """SELECT d::date AS day,
                    coalesce((SELECT sum(joint_size) FROM spools
                              WHERE shop_field='S' AND substr(fitup_date,1,10)=d::date::text), 0)   AS fitup_di,
                    coalesce((SELECT sum(joint_size) FROM spools
@@ -2797,7 +2797,7 @@ def page_wo_summary() -> None:
     # spool statuses from the same classification as the Classified report. The
     # old 5-bucket tally lumped fully-welded "awaiting IRN" and "ready to
     # release" spools into Under fabrication (469 there vs 98 here).
-    ss = reports.summarize(reports.classify(_all_spools()))
+    ss = reports.summarize(reports.classify(_all_spools(db._conn_name())))
     by_status = dict(zip(ss["Spool Status"], ss["Pipe Spools"]))
     prog = pd.DataFrame(
         [("Today's date", today.strftime("%d-%m-%Y (%A)")),
@@ -3156,7 +3156,7 @@ def page_update() -> None:
         if not already.empty:
             st.caption(f"Already IRN'd: {_spools_of(already)}")
         _clear_dates_ui("irn", joints, iso=iso, line=line, jlabel=jlabel)
-        irn_date_in = st.date_input("IRN Date", value=_today(), format="DD/MM/YYYY")
+        irn_date_in = st.date_input("IRN Date", value=_today(), format="DD/MM/YYYY", max_value=_today())
         irn_report = st.text_input("IRN Report No")
         if not ready:
             st.info("None of the spools picked are ready for an IRN.")
@@ -3232,7 +3232,7 @@ def page_update() -> None:
     picked = st.multiselect(f"Joint(s) to update — {len(opts)} ready",
                             list(opts), key=pick_key,
                             default=None if pick_key in st.session_state else list(opts))
-    d = st.date_input("Date", value=_today(), format="DD/MM/YYYY")
+    d = st.date_input("Date", value=_today(), format="DD/MM/YYYY", max_value=_today())
     if st.button(f"Save {mode.lower()} for {len(picked)} joint(s)", type="primary"):
         if not picked:
             st.warning("Select at least one joint.")
@@ -3309,7 +3309,8 @@ def page_qc_update() -> None:
 
     fill = st.columns([1, 1, 3])
     fill_date = fill[0].date_input(f"Set {fields[0][1]}", value=_today(),
-                                   format="DD/MM/YYYY", key="qc_fill_date")
+                                   max_value=_today(), format="DD/MM/YYYY",
+                                   key="qc_fill_date")
     if fill[1].button("Fill the column", key="qc_fill_btn",
                       help="Writes that date into every row below. Nothing is "
                            "saved until you press Save."):
@@ -3838,7 +3839,7 @@ def page_scan() -> None:
 
     picked = st.multiselect(f"Joints to mark {activity} complete", elig, default=elig)
     pin = st.text_input("Your PIN", type="password", max_chars=6)
-    wd = st.date_input("Date completed", value=_today(), format="DD/MM/YYYY")
+    wd = st.date_input("Date completed", value=_today(), format="DD/MM/YYYY", max_value=_today())
 
     if st.button(f"✅ Confirm {activity} for {len(picked)} joint(s)", type="primary",
                  use_container_width=True, disabled=not picked):
@@ -4236,9 +4237,9 @@ def _delivery_worklist(kind: str) -> None:
 
     # narrow a long worklist down before ticking
     fc = st.columns(2)
-    f_iso = fc[0].multiselect("Filter ISO DWG NO", _distinct("iso_dwg_no"),
+    f_iso = fc[0].multiselect("Filter ISO DWG NO", _distinct(db._conn_name(), "iso_dwg_no"),
                               key=f"{kind}_f_iso")
-    f_spool = fc[1].multiselect("Filter DWG SPOOL NO", _distinct("dwg_spool_no"),
+    f_spool = fc[1].multiselect("Filter DWG SPOOL NO", _distinct(db._conn_name(), "dwg_spool_no"),
                                 key=f"{kind}_f_spool")
     where_filter, fparams = "", {}
     if f_iso:
@@ -4327,7 +4328,7 @@ def _delivery_worklist(kind: str) -> None:
 
         c = st.columns(2)
         do_no = c[0].text_input(do_label, key=f"{kind}_do")
-        d = c[1].date_input("Delivery date", value=_today(), format="YYYY-MM-DD")
+        d = c[1].date_input("Delivery date", value=_today(), format="YYYY-MM-DD", max_value=_today())
         confirm = st.checkbox(f"Confirm — record {verb} for the ticked spools",
                               key=f"{kind}_confirm")
         if st.button(f"Record {verb}", type="primary", disabled=not confirm):
@@ -4379,20 +4380,20 @@ def _delivery_worklist(kind: str) -> None:
 
 
 @st.cache_data(ttl=120)
-def _distinct(col: str) -> list:
+def _distinct(conn_name: str, col: str) -> list:   # conn_name keys the cache per project
     return [x for x in db.query(
         f"SELECT DISTINCT {col} FROM spools WHERE coalesce(trim({col}::text),'')<>'' "
         f"ORDER BY 1", ttl=120)[col].tolist()]
 
 
 @st.cache_data(ttl=30)
-def _all_spools() -> pd.DataFrame:
+def _all_spools(conn_name: str) -> pd.DataFrame:   # conn_name keys the cache per project
     return db.query("SELECT * FROM spools", ttl=30)
 
 
 @st.cache_data(ttl=600, show_spinner="Classifying spools & building exports…")
-def _classify_payload():
-    """Heavy work (classify + two formatted xlsx workbooks) done once, cached.
+def _classify_payload(conn_name: str):
+    """conn_name keys the cache per project. Heavy work (classify + two formatted xlsx workbooks) done once, cached.
     Cleared by st.cache_data.clear() after any spools import/restore."""
     df = db.query("SELECT * FROM spools", ttl=600)
     classified = reports.classify(df)
@@ -4410,7 +4411,7 @@ def _classify_payload():
 def page_reports() -> None:
     st.header("Classified report & master database")
     _ensure_spool_type(db._conn_name())
-    summary, preview, x_classified, x_master, nrows, built = _classify_payload()
+    summary, preview, x_classified, x_master, nrows, built = _classify_payload(db._conn_name())
     n_spools = int(summary["Pipe Spools"].sum()) if not summary.empty else 0
 
     top = st.columns([4, 1], vertical_alignment="center")
@@ -4473,7 +4474,7 @@ _WCS_MAX_MB = 25
 
 
 @st.cache_data(ttl=600, show_spinner="Fetching document…")
-def _wcs_bytes(doc_id: int) -> bytes:
+def _wcs_bytes(conn_name: str, doc_id: int) -> bytes:   # conn_name: per-project cache
     # raw engine, not db.query() — Streamlit's SQL-connection cache can't
     # serialize a DataFrame that holds a bytea column.
     from sqlalchemy import text as _t
@@ -4564,7 +4565,7 @@ def page_qc_wcs() -> None:
     )
     row = view[view["id"] == sel].iloc[0]
     st.download_button(
-        f"⬇  Download  {row['filename']}", data=_wcs_bytes(int(sel)),
+        f"⬇  Download  {row['filename']}", data=_wcs_bytes(db._conn_name(), int(sel)),
         file_name=row["filename"], mime="application/octet-stream",
         type="primary", use_container_width=True,
     )
@@ -4938,7 +4939,6 @@ def _material_import_ui(*, table: str, template_fn, parse_fn, upsert_fn,
         if st.button(f"🚚 Replace {table} now", type="primary",
                      disabled=not confirm or clean.empty, key=f"{upload_key}_replace"):
             eng = db.engine()
-            from sqlalchemy import text as _t
             try:
                 with eng.begin() as cx:
                     _empty_table(cx, table)
@@ -5574,7 +5574,7 @@ def page_manpower() -> None:
         st.subheader("Add / update a day")
         with st.form("mp"):
             c = st.columns(3)
-            d = c[0].date_input("Date", value=_today(), format="YYYY-MM-DD")
+            d = c[0].date_input("Date", value=_today(), format="YYYY-MM-DD", max_value=_today())
             w = c[1].number_input("Total welders", min_value=0, step=1, value=0)
             fi = c[2].number_input("Total fitters", min_value=0, step=1, value=0)
             saved = st.form_submit_button("Save", type="primary")
@@ -5623,7 +5623,7 @@ def page_manpower() -> None:
     if can_edit:
         with st.form("concern", clear_on_submit=True):
             cc = st.columns([1, 1, 3])
-            cdate = cc[0].date_input("Date", value=_today(), format="YYYY-MM-DD",
+            cdate = cc[0].date_input("Date", value=_today(), max_value=_today(), format="YYYY-MM-DD",
                                      key="concern_date")
             ccat = cc[1].selectbox("Category", _CONCERN_CATEGORIES, key="concern_cat")
             cnote = cc[2].text_area("Concern", key="concern_note", height=68)
