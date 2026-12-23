@@ -332,6 +332,16 @@ create index if not exists idx_field_updates_recorded_at
 create index if not exists idx_field_updates_qr
     on public.field_updates (qr_id);
 
+-- wrong-PIN log: 5 misses inside 15 min locks that worker's scan sign-off
+-- for 15 min (the app also creates this itself on first use)
+create table if not exists public.field_pin_fails (
+    worker_id bigint not null,
+    failed_at timestamptz not null default now()
+);
+create index if not exists idx_field_pin_fails_worker
+    on public.field_pin_fails (worker_id, failed_at);
+alter table public.field_pin_fails enable row level security;
+
 -- =====================================================================
 -- Row Level Security
 -- RLS is ON for every table and NO anon/authenticated policies are

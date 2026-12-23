@@ -3428,6 +3428,13 @@ def _ensure_qr_schema(conn_name: str) -> bool:
         "DROP INDEX IF EXISTS public.uq_field_updates_joint_activity",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_field_updates_joint_activity "
         "ON public.field_updates (qr_id, joint_no, activity) WHERE qr_id IS NOT NULL",
+        # wrong-PIN log for the scan lockout (see _pin_lock_left)
+        """CREATE TABLE IF NOT EXISTS public.field_pin_fails (
+             worker_id bigint not null,
+             failed_at timestamptz not null default now())""",
+        "CREATE INDEX IF NOT EXISTS idx_field_pin_fails_worker "
+        "ON public.field_pin_fails (worker_id, failed_at)",
+        "ALTER TABLE public.field_pin_fails ENABLE ROW LEVEL SECURITY",
     ]
     for s in stmts:
         try:
@@ -3492,6 +3499,46 @@ def _ensure_spool_type(conn_name: str) -> bool:
     except Exception:
         pass
     return True
+
+
+PIN_MAX_FAILS = 5      # wrong PINs in a row ...
+PIN_LOCK_MIN = 15      # ... lock that worker's scan sign-off for this long
+
+
+def _pin_lock_left(worker_id: int) -> int:
+    """Minutes left on a worker's PIN lockout (0 = not locked).
+
+    Kept in the database, not session state: every QR scan opens a fresh
+    session, so a per-session counter would reset on each scan. Locked once
+    PIN_MAX_FAILS wrong tries fall inside the last PIN_LOCK_MIN minutes;
+    no fails are logged while locked, so it lifts PIN_LOCK_MIN minutes after
+    the last one."""
+    r = db.query(
+        f"""SELECT count(*) AS n,
+                   ceil(extract(epoch FROM max(failed_at)
+                        + interval '{PIN_LOCK_MIN} minutes' - now()) / 60) AS left_min
+              FROM field_pin_fails
+             WHERE worker_id = :w
+               AND failed_at > now() - interval '{PIN_LOCK_MIN} minutes'""",
+        {"w": int(worker_id)}, ttl=0,
+    ).iloc[0]
+    return max(1, int(r["left_min"])) if int(r["n"]) >= PIN_MAX_FAILS else 0
+
+
+def _pin_fail(worker_id: int) -> int:
+    """Log a wrong PIN; returns tries left before the lockout (0 = now locked)."""
+    db.execute("INSERT INTO field_pin_fails (worker_id) VALUES (:w)", {"w": int(worker_id)})
+    db.execute("DELETE FROM field_pin_fails WHERE failed_at < now() - interval '1 day'")
+    n = int(db.query(
+        f"""SELECT count(*) AS n FROM field_pin_fails WHERE worker_id = :w
+              AND failed_at > now() - interval '{PIN_LOCK_MIN} minutes'""",
+        {"w": int(worker_id)}, ttl=0,
+    ).iloc[0]["n"])
+    return max(0, PIN_MAX_FAILS - n)
+
+
+def _pin_clear(worker_id: int) -> None:
+    db.execute("DELETE FROM field_pin_fails WHERE worker_id = :w", {"w": int(worker_id)})
 
 
 def _field_workers(trade_needed: str) -> pd.DataFrame:
@@ -3843,9 +3890,21 @@ def page_scan() -> None:
 
     if st.button(f"✅ Confirm {activity} for {len(picked)} joint(s)", type="primary",
                  use_container_width=True, disabled=not picked):
-        if (pin or "").strip() != str(wrow["pin"]):
-            st.error("Wrong PIN.")
+        wid = int(wrow["id"])
+        left = _pin_lock_left(wid)
+        if left:
+            st.error(f"Too many wrong PINs for {who} — locked for {left} more "
+                     f"minute(s). Ask an admin to unlock it on Field workers.")
             return
+        if (pin or "").strip() != str(wrow["pin"]):
+            tries = _pin_fail(wid)
+            if tries:
+                st.error(f"Wrong PIN. {tries} tr{'y' if tries == 1 else 'ies'} left "
+                         f"before a {PIN_LOCK_MIN}-minute lock.")
+            else:
+                st.error(f"Wrong PIN. {who} is now locked for {PIN_LOCK_MIN} minutes.")
+            return
+        _pin_clear(wid)
 
         seq = f" AND coalesce({needs},'') <> '' " if needs else ""
         by_col = {"fitup_date": "fitup_by", "welding_date": "welding_by",
@@ -3939,9 +3998,19 @@ def page_field_workers() -> None:
     if is_admin:
         st.markdown("**Admin**")
         labels = (df["name"] + "  ·  " + df["trade"]).tolist()
-        cc = st.columns([3, 1, 1])
+        cc = st.columns([3, 1, 1, 1])
         pick = cc[0].selectbox("Worker", labels, label_visibility="collapsed")
         sel = df.iloc[labels.index(pick)]
+        lock_left = _pin_lock_left(int(sel["id"]))
+        if cc[3].button("🔓 Unlock PIN", use_container_width=True, disabled=not lock_left,
+                        help=(f"Locked — {lock_left} min left" if lock_left
+                              else "Not locked")):
+            _pin_clear(int(sel["id"]))
+            st.toast(f"Unlocked {sel['name']}.")
+            st.rerun()
+        if lock_left:
+            st.warning(f"{sel['name']} is locked out of scan sign-off for "
+                       f"{lock_left} more minute(s) after {PIN_MAX_FAILS} wrong PINs.")
         if cc[1].button("Toggle active", use_container_width=True):
             db.execute("UPDATE field_workers SET active = NOT active WHERE id = :i",
                        {"i": int(sel["id"])})
