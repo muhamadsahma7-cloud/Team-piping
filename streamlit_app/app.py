@@ -2195,8 +2195,9 @@ def page_daily() -> None:
     wo_df = _period_group(s, s, "wo_no", "WO no")
     batch_df = _period_group(s, s, "batch_no", "Batch no")
     area_df = _period_group(s, s, "area", "Area")
-    g1, g2, g3 = st.tabs(["By work order", "By batch", "By area"])
-    for tab, df_g in ((g1, wo_df), (g2, batch_df), (g3, area_df)):
+    line_df = _period_group(s, s, "line_no", "Line no")
+    g1, g2, g3, g4 = st.tabs(["By work order", "By batch", "By area", "By line no"])
+    for tab, df_g in ((g1, wo_df), (g2, batch_df), (g3, area_df), (g4, line_df)):
         with tab:
             if df_g.empty:
                 st.caption("No activity on this day.")
@@ -2247,7 +2248,7 @@ def page_daily() -> None:
         "⬇ Daily report (.xlsx)",
         data=reports.build_weekly_report_xlsx(label, key_rows, worked, wo_df, batch_df,
                                               area_df, concern_df, title="DAILY REPORT",
-                                              daily_sheet="Joints worked"),
+                                              daily_sheet="Joints worked", line=line_df),
         file_name=f"daily_report_{s}_{reports.stamp()}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
