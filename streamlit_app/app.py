@@ -5612,7 +5612,9 @@ def page_admin() -> None:
             st.success(f"Dropped `{pick}`.")
             st.rerun()
 
-    st.info("Supabase also keeps automated daily backups — dashboard → Database → Backups.")
+    st.info("Supabase also keeps automated daily backups — dashboard → Database → Backups. "
+            "An encrypted off-site copy is made every night on GitHub (Actions → "
+            "Nightly database backup); restore steps are in `supabase/BACKUP.md`.")
 
     # ---------------- spool type ----------------
     st.divider()
