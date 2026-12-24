@@ -1148,7 +1148,7 @@ def page_overview() -> None:
         st.container(key=key).progress(
             min(pct, 1.0), text=f"{label}: {val:,.2f} / {shop_di:,.2f}  ({pct*100:.1f}%)")
 
-    _overview_fab(asof)
+    fab = _overview_fab(asof)
 
     # Key figures, grouped. 27 tiles under one heading in rows of 6/5/5/3/3/3/3
     # was a wall to scan - dia-inch totals, rates and spool counts all mixed
@@ -1360,6 +1360,9 @@ def page_overview() -> None:
             )),
             use_container_width=True,
         )
+
+    if fab:
+        _overview_fab_charts(*fab)
 
     # Schedule against the Targets & plan settings - same formulas as that
     # page's Plan vs actual table, counted to the as-of date.
@@ -1717,14 +1720,15 @@ def _view_only(perm: str) -> bool:
                 - {"", "view-only", "Generate Reports"})
 
 
-def _overview_fab(asof: date) -> None:
-    """The burndown block on Overview. Nothing at all until it is set up, and
-    view-only (client) accounts get it only for projects opened to them."""
+def _overview_fab(asof: date) -> tuple[dict, dict] | None:
+    """The Shop fab progress figures on Overview; returns what _overview_fab_charts
+    draws further down. Nothing at all until it is set up, and view-only (client)
+    accounts get it only for projects opened to them."""
     client = _view_only(st.session_state.get("permission", ""))
     ps = [p for p in _fab_load(db.get_settings())
           if p.get("show", True) and (p.get("client") or not client)]
     if not ps:
-        return
+        return None
     st.subheader("Shop fab progress")
     p = ps[0]
     if len(ps) > 1:
@@ -1734,11 +1738,10 @@ def _overview_fab(asof: date) -> None:
     b = _fab_burndown(p, asof)
     if b is None:
         st.warning("This plan has no working days between its start and target date.")
-        return
+        return None
     if not b["total"]:
         st.info("No dia-inch in this project yet.")
-        return
-    tok = _TOK_DARK if is_dark() else _TOK_LIGHT
+        return None
     m = st.container(key="kf_fab").columns(4)
     m[0].metric("Total dia-inch", f"{b['total']:,.2f}", border=True)
     m[1].metric("Target productivity / day", f"{b['per_day']:,.2f}",
@@ -1763,6 +1766,12 @@ def _overview_fab(asof: date) -> None:
     else:
         need = "no working days left"
     st.caption(f"{p['name']} · {b['start']:%d %b %Y} → target **{b['target']:%d %b %Y}** · {need}")
+    return p, b
+
+
+def _overview_fab_charts(p: dict, b: dict) -> None:
+    st.subheader("Burndown (shop dia-inch)")
+    tok = _TOK_DARK if is_dark() else _TOK_LIGHT
     g = st.columns(2)
     g[0].altair_chart(_fab_chart(b, "Fit-up", tok["st_fitup"]), use_container_width=True)
     g[1].altair_chart(_fab_chart(b, "Welding", tok["st_weld"]), use_container_width=True)
