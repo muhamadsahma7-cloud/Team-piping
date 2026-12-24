@@ -1309,15 +1309,18 @@ def page_overview() -> None:
         if total_wd > 0 and target_date >= plan_start:
             end = max(target_date, asof, plan_start)
             idx = pd.date_range(plan_start, end, freq="D")
-            plan_curve = pd.DataFrame({
-                "d": idx,
-                "k": "Plan",
-                "Cumulative dia-inch": [
-                    scope_di * _s_curve(_wdays(plan_start, min(x.date(), target_date),
-                                               rest_s, hol_s) / total_wd)
-                    for x in idx
-                ],
-            })
+            lag = _weld_lag(cfg, total_wd)
+            # welding a few days behind fit-up gives two plan lines; with no gap
+            # they would lie on top of each other, so there is one
+            plan_curve = pd.concat([
+                pd.DataFrame({
+                    "d": idx, "k": k,
+                    "Cumulative dia-inch": [
+                        scope_di * _plan_share(_wdays(plan_start, min(x.date(), target_date),
+                                                      rest_s, hol_s), total_wd, lag, weld)
+                        for x in idx],
+                }) for k, weld in ([("Plan fit-up", False), ("Plan welding", True)] if lag
+                                   else [("Plan", False)])], ignore_index=True)
 
     if sc.empty and plan_curve is None:
         st.caption("No dated activity yet.")
@@ -1337,18 +1340,18 @@ def page_overview() -> None:
 
         title = ("Plan vs fit-up vs welding" if plan_curve is not None
                  else "Cumulative fit-up vs welding")
+        lines = [k for k in _SC_LINES if k in {"Fit-up", "Welding", *sc["k"]}]
         st.altair_chart(
             dark_alt(alt.Chart(sc).mark_line().encode(
                 x=alt.X("d:T", title="Date"),
                 y=alt.Y("Cumulative dia-inch:Q", title="Cumulative dia-inch"),
+                # same field, title and domain: one legend showing colour and dash
                 color=alt.Color("k:N", title="Activity",
-                                scale=alt.Scale(domain=["Plan", "Fit-up", "Welding"],
-                                                range=["#8aa0bd", "#5ea0ff", "#34d399"])),
+                                scale=alt.Scale(domain=lines, range=[_SC_LINES[k][0] for k in lines])),
                 strokeDash=alt.StrokeDash(
-                    "k:N", legend=None,
-                    scale=alt.Scale(domain=["Plan", "Fit-up", "Welding"],
-                                    range=[[5, 4], [1, 0], [1, 0]])),
-                strokeWidth=alt.condition("datum.k == 'Plan'", alt.value(2),
+                    "k:N", title="Activity",
+                    scale=alt.Scale(domain=lines, range=[_SC_LINES[k][1] for k in lines])),
+                strokeWidth=alt.condition("indexof(datum.k, 'Plan') == 0", alt.value(2),
                                           alt.value(2.5)),
                 tooltip=[alt.Tooltip("d:T", title="date"), "k:N",
                          alt.Tooltip("Cumulative dia-inch:Q", format=",.1f")],
@@ -1588,6 +1591,29 @@ def _s_curve(t: float) -> float:
     peak momentum -> tapering off), instead of a straight linear ramp."""
     t = 0.0 if t < 0 else (1.0 if t > 1 else t)
     return t * t * (3 - 2 * t)
+
+
+# S-curve lines on Overview: colour, dash. A plan takes its activity's colour.
+_SC_LINES = {"Plan": ("#8aa0bd", [5, 4]),
+             "Plan fit-up": ("#5ea0ff", [5, 4]), "Fit-up": ("#5ea0ff", [1, 0]),
+             "Plan welding": ("#34d399", [5, 4]), "Welding": ("#34d399", [1, 0])}
+
+
+def _weld_lag(cfg: dict, total_wd: int) -> int:
+    """Working days welding runs behind fit-up in the plan curves (Targets &
+    plan). 0 when not set, or when it leaves no days to work in."""
+    try:
+        lag = int(cfg.get("weld_lag") or 0)
+    except ValueError:
+        return 0
+    return lag if 0 < lag < total_wd else 0
+
+
+def _plan_share(elapsed_wd: int, total_wd: int, lag: int, weld: bool) -> float:
+    """Planned share of the scope after `elapsed_wd` working days, on the S-curve.
+    Fit-up starts on the plan start and finishes `lag` working days before the
+    target; welding starts `lag` working days later and finishes on the target."""
+    return _s_curve((elapsed_wd - (lag if weld else 0)) / (total_wd - lag))
 
 
 def _parse_dates(text: str) -> tuple[set[date], list[str]]:
@@ -1969,7 +1995,8 @@ def page_targets() -> None:
     # session opens the page; keyed widgets then keep their value on every
     # rerun / page switch (previously they reset and looked "unsaved").
     for _k, _v in {"tp_start": d_start, "tp_target": d_target, "tp_scope": d_scope,
-                   "tp_rest": d_rest, "tp_hol": d_hol_text}.items():
+                   "tp_rest": d_rest, "tp_hol": d_hol_text,
+                   "tp_lag": _weld_lag(cfg, 1000)}.items():
         st.session_state.setdefault(_k, _v)
 
     with st.form("plan"):
@@ -1987,6 +2014,12 @@ def page_targets() -> None:
             "Public holidays (one date per line, YYYY-MM-DD)",
             key="tp_hol", height=120, placeholder="2026-01-01\n2026-05-01",
         )
+        weld_lag = st.number_input(
+            "Welding behind fit-up (working days)", min_value=0, max_value=60, step=1,
+            key="tp_lag",
+            help="Splits the plan line of the S-curve in two: fit-up finishes this many "
+                 "working days before the target, welding starts this many days after the "
+                 "plan start. 0 = one plan line. Target/day and delay figures don't change.")
         if st.form_submit_button("Save plan", type="primary", disabled=not can_edit):
             hol_set, bad = _parse_dates(hol_text)
             if bad:
@@ -1999,11 +2032,12 @@ def page_targets() -> None:
                     "target_date": target_date.isoformat(),
                     "scope": scope, "rest": ",".join(map(str, rest)),
                     "holidays": ",".join(sorted(d.isoformat() for d in hol_set)),
+                    "weld_lag": int(weld_lag),
                 })
                 _log_edit("Targets & plan", "Save plan",
                           f"start {plan_start.isoformat()} · target {target_date.isoformat()} · "
                           f"scope {scope} · rest days {','.join(map(str, rest)) or 'none'} · "
-                          f"{len(hol_set)} holiday(s)")
+                          f"{len(hol_set)} holiday(s) · welding {int(weld_lag)} day(s) behind")
                 st.cache_data.clear()
                 st.success("Plan saved.")
                 st.rerun()
@@ -2205,8 +2239,10 @@ def page_targets() -> None:
         with st.expander(f"{name}: planned vs actual vs recovery"):
             act = (sdf.assign(dt=pd.to_datetime(sdf["dt"])).set_index("dt")["di"]
                    .reindex(idx, fill_value=0).cumsum())
-            planned = [scope_di * _s_curve(_wdays(plan_start, min(x.date(), target_date),
-                                                  rest_s, hol_s) / total_wd)
+            planned = [scope_di * _plan_share(_wdays(plan_start, min(x.date(), target_date),
+                                                     rest_s, hol_s), total_wd,
+                                              _weld_lag({"weld_lag": weld_lag}, total_wd),
+                                              name == "Welding")
                       for x in idx]
             frame = {"Planned": planned, "Actual": act.values}
             done_n = float(act.get(pd.Timestamp(today), act.iloc[-1] if len(act) else 0.0))
