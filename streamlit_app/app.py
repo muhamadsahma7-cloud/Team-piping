@@ -1148,8 +1148,6 @@ def page_overview() -> None:
         st.container(key=key).progress(
             min(pct, 1.0), text=f"{label}: {val:,.2f} / {shop_di:,.2f}  ({pct*100:.1f}%)")
 
-    _overview_fab(asof)
-
     # Key figures, grouped. 27 tiles under one heading in rows of 6/5/5/3/3/3/3
     # was a wall to scan - dia-inch totals, rates and spool counts all mixed
     # together. Same tiles, same order of importance, but split by what they
@@ -1360,6 +1358,8 @@ def page_overview() -> None:
             )),
             use_container_width=True,
         )
+
+    _overview_fab(asof)
 
     # Schedule against the Targets & plan settings - same formulas as that
     # page's Plan vs actual table, counted to the as-of date.
