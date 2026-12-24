@@ -825,6 +825,39 @@ def _ekey(p, s_, j=None) -> str:
     """Short joint/spool label for edit_log details: 'pg 2 · SP-01 · J3'."""
     return f"pg {p} · {s_}" + (f" · J{j}" if j is not None else "")
 
+# ---------------------------------------------------------------- scope
+# The tracking sheet marks each joint's scope inside REMARK: "[SCOPE: NAEC]",
+# "[SCOPE: DOMINANT]" or "[SCOPE: not marked - CHECK]". Dashboards, reports and
+# work lists show NAEC's own joints; an admin can switch to every scope from the
+# sidebar. Only the display is narrowed: scanning a QR, imports, snapshots, the
+# backup and the master database export always work on every row, so exporting
+# and re-importing the master sheet can't drop the other scopes.
+_NAEC_SQL = "strpos(upper(coalesce(remark,'')), '[SCOPE: NAEC]') > 0"
+_DOMINANT_SQL = "strpos(upper(coalesce(remark,'')), '[SCOPE: DOMINANT]') > 0"
+
+
+def _naec_only() -> bool:
+    """True while pages are narrowed to NAEC scope. A database with no scope
+    marks at all (another project) is never narrowed - it would show nothing."""
+    if not st.session_state.get("naec_only", True):
+        return False
+    return bool(db.query(f"SELECT EXISTS (SELECT 1 FROM spools WHERE {_NAEC_SQL}) v",
+                         ttl=60)["v"].iloc[0])
+
+
+def _scoped(sql: str, naec: bool) -> str:
+    """The same SELECT, reading NAEC joints only when `naec`."""
+    if not naec:
+        return sql
+    return re.sub(r"\bFROM\s+spools\b(?!\s+[sg]\b)",
+                  f"FROM (SELECT * FROM spools WHERE {_NAEC_SQL}) spools", sql)
+
+
+def _q(sql: str, params: dict | None = None, ttl: int = 60) -> pd.DataFrame:
+    """db.query for anything a page shows: follows the scope switch."""
+    return db.query(_scoped(sql, _naec_only()), params, ttl=ttl)
+
+
 # Straight pipe (Spool type) doesn't need fit-up/welding dates to be ready
 # to release. Spool type alone decides (Straight Pipe | Fabricated Spool);
 # blank counts as Fabricated Spool (mirrors reports._is_straight_pipe).
@@ -1023,7 +1056,7 @@ def _overview_schedule(asof: date) -> dict | None:
     total_wd = _wdays(plan_start, target_date, rest_s, hol_s)
     if total_wd <= 0:
         return None
-    q = db.query(
+    q = _q(
         f"""SELECT coalesce(sum(joint_size),0) AS scope_di,
                    coalesce(sum(joint_size) FILTER (WHERE fitup_date ~ '{_ISO}'
                      AND substr(fitup_date,1,10) <= :asof),0)   AS fitup,
@@ -1062,7 +1095,7 @@ def page_overview() -> None:
     st.header("Project dashboard")
     _ensure_spool_type(db._conn_name())
 
-    rng = db.query(
+    rng = _q(
         f"""SELECT
               min(substr(fitup_date,1,10)) FILTER (WHERE fitup_date ~ '{_ISO}') AS lo,
               greatest(max(substr(fitup_date,1,10)) FILTER (WHERE fitup_date ~ '{_ISO}'),
@@ -1080,7 +1113,7 @@ def page_overview() -> None:
         c[1].info(f"Showing the project as it stood on **{asof.isoformat()}** "
                   f"(recorded activity {lo.isoformat()} → {min(asof, hi).isoformat()}).")
 
-    s = db.query(_STATS_SQL, {"asof": asof.isoformat()}, ttl=30).iloc[0]
+    s = _q(_STATS_SQL, {"asof": asof.isoformat()}, ttl=30).iloc[0]
     is_today = asof == _today()
     f = lambda x: f"{float(x or 0):,.2f}"
 
@@ -1238,7 +1271,7 @@ def page_overview() -> None:
                      "has a site delivery date.")
 
     st.subheader("Cumulative S-curve (shop dia-inch)")
-    sc = db.query(
+    sc = _q(
         f"""
         SELECT substr(fitup_date,1,10) AS d, sum(joint_size) AS v, 'Fit-up' AS k
         FROM spools WHERE shop_field='S' AND fitup_date ~ '{_ISO}'
@@ -1262,7 +1295,7 @@ def page_overview() -> None:
         hol_s, _ = _parse_dates(cfg.get("holidays") or "")
         scope_where = ("AND lower(coalesce(status,''))='issued' "
                        "AND upper(trim(coalesce(workable,'')))='Y'") if scope == "issued" else ""
-        scope_di = float(db.query(
+        scope_di = float(_q(
             f"SELECT coalesce(sum(joint_size),0) v FROM spools WHERE shop_field='S' {scope_where}",
             ttl=60,
         ).iloc[0]["v"])
@@ -1375,7 +1408,7 @@ def page_overview() -> None:
         select_keys = ", ".join(f'{k} AS "{lab}"' for k, lab in zip(keys, labs))
         group_nums = ", ".join(str(i + 1) for i in range(len(cols)))
         quoted_labs = [f'"{lab}"' for lab in labs]
-        d = db.query(
+        d = _q(
             f"""
             SELECT {select_keys},
                    count(*) AS joints,
@@ -1392,7 +1425,7 @@ def page_overview() -> None:
         )
         extra_cols = []
         if spool_counts:
-            sp = db.query(
+            sp = _q(
                 f"""
                 WITH s AS (
                     SELECT {select_keys},
@@ -1474,7 +1507,7 @@ def page_overview() -> None:
         # figures above, so this ties to them. "delivered" is site delivery -
         # the terminal state, same as the "Delivered to site" metric; a spool
         # sitting at the painting shop still counts as balance to deliver.
-        mat = db.query(
+        mat = _q(
             f"""
             WITH s AS (
                 -- one row per spool: a spool's material taken as its first
@@ -1567,7 +1600,7 @@ def page_targets() -> None:
     can_edit = perm == "all" or "Targets" in perm or "Project Summary" in perm
     cfg = db.get_settings()
 
-    lo_row = db.query(
+    lo_row = _q(
         f"SELECT min(substr(fitup_date,1,10)) lo FROM spools WHERE fitup_date ~ '{_ISO}'",
         ttl=300,
     ).iloc[0]
@@ -1636,13 +1669,13 @@ def page_targets() -> None:
     today = _today()
     scope_where = ("AND lower(coalesce(status,''))='issued' "
                    "AND upper(trim(coalesce(workable,'')))='Y'") if scope == "issued" else ""
-    scope_di = float(db.query(
+    scope_di = float(_q(
         f"SELECT coalesce(sum(joint_size),0) v FROM spools WHERE shop_field='S' {scope_where}",
         ttl=60,
     ).iloc[0]["v"])
 
     def series(col: str) -> pd.DataFrame:
-        return db.query(
+        return _q(
             f"""SELECT substr({col},1,10) AS dt, sum(joint_size) AS di
                 FROM spools
                 WHERE shop_field='S' AND {col} ~ '{_ISO}' {scope_where}
@@ -1745,7 +1778,7 @@ def page_targets() -> None:
 
         # average output per person per day, from manpower_reports (same basis
         # as the dashboard's "Avg fit-up / fitter" and "Avg welding / welder")
-        ph = db.query(
+        ph = _q(
             f"""
             SELECT
               (SELECT avg(CASE WHEN mr.total_fitters>0 THEN fd.d/mr.total_fitters END)
@@ -1928,7 +1961,7 @@ ORDER BY "Balance Welding" DESC, "Balance Fit-Up" DESC, j.wo
 def _period_figures(s_: str, e_: str) -> pd.Series:
     """Key figures for one date range (inclusive). Shared by Weekly report
     and Monthly report so a fix to one applies to both."""
-    return db.query(
+    return _q(
         f"""WITH sp AS (
               SELECT iso_dwg_no, line_no, iso_run_no, dwg_spool_no,
                      sum(joint_size) AS di,
@@ -1966,7 +1999,7 @@ def _period_figures(s_: str, e_: str) -> pd.Series:
 def _project_to_date(e_: str) -> pd.Series:
     """Cumulative fit-up/welding vs the whole job, as at date e_ (inclusive).
     Shared by Weekly report and Monthly report."""
-    return db.query(
+    return _q(
         f"""SELECT
               (SELECT coalesce(sum(joint_size),0) FROM spools WHERE shop_field='S')  AS total_di,
               (SELECT coalesce(sum(joint_size),0) FROM spools WHERE shop_field='S'
@@ -1981,7 +2014,7 @@ def _project_to_date(e_: str) -> pd.Series:
 def _period_group(s_: str, e_: str, dim: str, label_: str) -> pd.DataFrame:
     """Fit-up/welding dia-inch in one date range, grouped by a spool column
     (wo_no / batch_no / area). Shared by Weekly report and Monthly report."""
-    g = db.query(
+    g = _q(
         f"""SELECT {dim} AS grp,
                    coalesce(sum(CASE WHEN fitup_date ~ '{_ISO}'
                         AND substr(fitup_date,1,10) BETWEEN :s AND :e
@@ -2022,7 +2055,7 @@ def _daily_breakdown_chart(s_: str, e_: str, *, rotate: bool = False) -> pd.Data
     """The 'Daily fit-up vs welding' bar chart + returns the underlying daily
     DataFrame (for the on-screen table and Excel export). Shared by Weekly
     report and Monthly report."""
-    daily = db.query(
+    daily = _q(
         """SELECT d::date AS day,
                    coalesce((SELECT sum(joint_size) FROM spools
                              WHERE shop_field='S' AND substr(fitup_date,1,10)=d::date::text), 0)   AS fitup_di,
@@ -2078,7 +2111,7 @@ def _plan_cfg() -> dict:
         scope_where = ("AND lower(coalesce(status,''))='issued' "
                        "AND upper(trim(coalesce(workable,'')))='Y'"
                        if cfg.get("scope", "issued") == "issued" else "")
-        scope_di = float(db.query(
+        scope_di = float(_q(
             f"SELECT coalesce(sum(joint_size),0) v FROM spools WHERE shop_field='S' {scope_where}",
             ttl=60).iloc[0]["v"])
         total_wd = _wdays(out["start"], out["target"], rest_s, hol_s)
@@ -2205,7 +2238,7 @@ def page_daily() -> None:
                  help="Same projection as the Overview's Schedule row, as of this day.")
 
     # ---- the joints behind the figures -------------------------------------
-    jdf = db.query(
+    jdf = _q(
         """SELECT substr(fitup_date,1,10) = :d AS is_fu,
                   substr(welding_date,1,10) = :d AS is_wd,
                   coalesce(wo_no,'') AS wo, coalesce(iso_dwg_no,'') AS iso,
@@ -2414,7 +2447,7 @@ def page_weekly() -> None:
         hol_s, _ = _parse_dates(cfg.get("holidays") or "")
         scope_where = ("AND lower(coalesce(status,''))='issued' "
                        "AND upper(trim(coalesce(workable,'')))='Y'") if scope == "issued" else ""
-        scope_di = float(db.query(
+        scope_di = float(_q(
             f"SELECT coalesce(sum(joint_size),0) v FROM spools WHERE shop_field='S' {scope_where}",
             ttl=60,
         ).iloc[0]["v"])
@@ -2649,7 +2682,7 @@ def page_monthly() -> None:
         hol_s, _ = _parse_dates(cfg.get("holidays") or "")
         scope_where = ("AND lower(coalesce(status,''))='issued' "
                        "AND upper(trim(coalesce(workable,'')))='Y'") if scope == "issued" else ""
-        scope_di = float(db.query(
+        scope_di = float(_q(
             f"SELECT coalesce(sum(joint_size),0) v FROM spools WHERE shop_field='S' {scope_where}",
             ttl=60,
         ).iloc[0]["v"])
@@ -2780,7 +2813,7 @@ def page_wo_summary() -> None:
     today = _today()
     STALL_DAYS = 7          # open WO with no fit-up / welding for this long
 
-    wo = db.query(_WO_TABLE_SQL, {"today": today.isoformat()}, ttl=30)
+    wo = _q(_WO_TABLE_SQL, {"today": today.isoformat()}, ttl=30)
     for cc in ("Total Dia Inch", "Balance Fit-Up", "Balance Welding"):
         wo[cc] = wo[cc].astype(float)
     for cc in ("Spools", "Spools welded", "Delivered to site"):
@@ -2843,14 +2876,14 @@ def page_wo_summary() -> None:
                money=("Total Dia Inch", "Balance Fit-Up", "Balance Welding"))
 
     # ---- progress summary ----
-    p = db.query(_PROGRESS_SQL, {"today": today.isoformat()}, ttl=30).iloc[0]
+    p = _q(_PROGRESS_SQL, {"today": today.isoformat()}, ttl=30).iloc[0]
     cum_fu, cum_wd = float(p["cum_fitup"]), float(p["cum_weld"])
     insp = lambda n, of: (f"{n:,.2f} of {of:,.2f} ({n / of * 100:.0f}%)" if of
                           else f"{n:,.2f}")
     # spool statuses from the same classification as the Classified report. The
     # old 5-bucket tally lumped fully-welded "awaiting IRN" and "ready to
     # release" spools into Under fabrication (469 there vs 98 here).
-    ss = reports.summarize(reports.classify(_all_spools(db._conn_name())))
+    ss = reports.summarize(reports.classify(_all_spools(db._conn_name(), _naec_only())))
     by_status = dict(zip(ss["Spool Status"], ss["Pipe Spools"]))
     prog = pd.DataFrame(
         [("Today's date", today.strftime("%d-%m-%Y (%A)")),
@@ -2871,7 +2904,7 @@ def page_wo_summary() -> None:
     st.dataframe(prog, use_container_width=True, hide_index=True)
 
     # ---- work order totals ----
-    t = db.query(_WO_TOTALS_SQL, ttl=30).iloc[0]
+    t = _q(_WO_TOTALS_SQL, ttl=30).iloc[0]
     totals = pd.DataFrame([
         ("Total dia-inch in database", t["total_db"]),
         ("Total dia-inch issued work order", t["issued"]),
@@ -2998,7 +3031,7 @@ def _spool_picker(key_prefix: str, *, extra_help: str = ""):
     (iso, line, pages, pairs, joints, sp_lbl, jlabel, multi_spool).
     Widget keys are prefixed so the two pages keep separate state."""
     base = _QC_BASE
-    iso_opts = db.query(
+    iso_opts = _q(
         f"SELECT DISTINCT iso_dwg_no {base} AND coalesce(iso_dwg_no,'')<>'' ORDER BY 1",
         ttl=0,
     )["iso_dwg_no"].tolist()
@@ -3006,7 +3039,7 @@ def _spool_picker(key_prefix: str, *, extra_help: str = ""):
     if not iso:
         return None
 
-    line_opts = db.query(
+    line_opts = _q(
         f"SELECT DISTINCT line_no {base} AND iso_dwg_no=:i AND coalesce(line_no,'')<>'' ORDER BY 1",
         {"i": iso}, ttl=0,
     )["line_no"].tolist()
@@ -3014,7 +3047,7 @@ def _spool_picker(key_prefix: str, *, extra_help: str = ""):
     if not line:
         return None
 
-    page_opts = db.query(
+    page_opts = _q(
         f"SELECT DISTINCT iso_run_no {base} AND iso_dwg_no=:i AND line_no=:l "
         f"AND coalesce(iso_run_no,'')<>'' ORDER BY 1",
         {"i": iso, "l": line}, ttl=0,
@@ -3034,7 +3067,7 @@ def _spool_picker(key_prefix: str, *, extra_help: str = ""):
     # Spool options are concrete (page, spool) pairs: the same DWG SPOOL NO can
     # exist on more than one page, so a bare name would be ambiguous once
     # several pages are in play.
-    sp_rows = db.query(
+    sp_rows = _q(
         f"SELECT DISTINCT iso_run_no, dwg_spool_no {base} AND iso_dwg_no=:i AND line_no=:l "
         f"AND iso_run_no = ANY(:pp) AND coalesce(dwg_spool_no,'')<>'' ORDER BY 1, 2",
         {"i": iso, "l": line, "pp": pages}, ttl=0,
@@ -3056,7 +3089,7 @@ def _spool_picker(key_prefix: str, *, extra_help: str = ""):
         return None
     pairs = [pair_of[x] for x in picked_lbls]
 
-    jq = db.query(
+    jq = _q(
         f"""SELECT iso_run_no, dwg_spool_no, joint_no, joint_size,
                    coalesce(item_1,'')         AS item_1,
                    coalesce(sch_rating_1,'')   AS sch_rating_1,
@@ -4211,7 +4244,7 @@ def page_qr_labels() -> None:
     gcond = " AND ".join(f"coalesce(s.{c},'') = coalesce(g.{c},'')" for c in _SPOOL_KEY)
     grp = ", ".join(_SPOOL_KEY)
 
-    stat = db.query(
+    stat = _q(
         f"""WITH g AS (
               SELECT {grp}, bool_or(coalesce(qr_id,'')<>'') AS coded
                 FROM spools WHERE {_qr_scope()} GROUP BY {grp}
@@ -4248,7 +4281,7 @@ def page_qr_labels() -> None:
                      WHERE {_qr_scope('s')} AND coalesce(s.qr_id,'')=''
                        AND {" AND ".join(f"coalesce(s.{c},'')=coalesce(x.{c},'')" for c in _SPOOL_KEY)}"""
             )
-        groups = db.query(
+        groups = _q(
             f"""SELECT {", ".join(f"coalesce({c},'') AS {c}" for c in _SPOOL_KEY)}
                   FROM spools WHERE {_qr_scope()}
                  GROUP BY {grp} HAVING bool_and(coalesce(qr_id,'')='')""",
@@ -4317,7 +4350,7 @@ def page_qr_labels() -> None:
     filt, params = "", {}
     if scope == "Straight pipe only":
         filt = f"AND {_IS_STRAIGHT_SQL}"
-    _pick_from = lambda c: db.query(
+    _pick_from = lambda c: _q(
         f"SELECT DISTINCT {c} v FROM spools WHERE {_qr_scope()} "
         f"AND coalesce({c},'')<>'' ORDER BY 1", ttl=0)["v"].tolist()
     if scope == "By work order":
@@ -4330,7 +4363,7 @@ def page_qr_labels() -> None:
         params = {"v": st.selectbox("ISO DWG NO", _pick_from("iso_dwg_no"))}
         filt = "AND iso_dwg_no = :v"
 
-    rows = db.query(
+    rows = _q(
         f"""SELECT qr_id,
                    string_agg(DISTINCT nullif(wo_no,''), ', ')          AS wo,
                    string_agg(DISTINCT nullif(batch_no,''), ', ')       AS batch,
@@ -4408,9 +4441,9 @@ def _delivery_worklist(kind: str) -> None:
 
     # narrow a long worklist down before ticking
     fc = st.columns(2)
-    f_iso = fc[0].multiselect("Filter ISO DWG NO", _distinct(db._conn_name(), "iso_dwg_no"),
+    f_iso = fc[0].multiselect("Filter ISO DWG NO", _distinct(db._conn_name(), "iso_dwg_no", _naec_only()),
                               key=f"{kind}_f_iso")
-    f_spool = fc[1].multiselect("Filter DWG SPOOL NO", _distinct(db._conn_name(), "dwg_spool_no"),
+    f_spool = fc[1].multiselect("Filter DWG SPOOL NO", _distinct(db._conn_name(), "dwg_spool_no", _naec_only()),
                                 key=f"{kind}_f_spool")
     where_filter, fparams = "", {}
     if f_iso:
@@ -4419,7 +4452,7 @@ def _delivery_worklist(kind: str) -> None:
     if f_spool:
         where_filter += " AND dwg_spool_no = ANY(:f_spool)"
         fparams["f_spool"] = f_spool
-    df = db.query(
+    df = _q(
         f"""
         WITH base AS (
             -- aggregated over EVERY row of the spool first, then filtered below -
@@ -4531,7 +4564,7 @@ def _delivery_worklist(kind: str) -> None:
 
     with st.expander(f"Already sent ({'painting' if painting else 'site'})"):
         st.dataframe(
-            db.query(
+            _q(
                 f"""SELECT iso_dwg_no, line_no, iso_run_no AS page_no, dwg_spool_no,
                            CASE WHEN bool_or({_IS_STRAIGHT_SQL}) THEN 'Straight Pipe'
                                 ELSE 'Fabricated Spool' END       AS spool_type,
@@ -4549,29 +4582,30 @@ def _delivery_worklist(kind: str) -> None:
 
 
 @st.cache_data(ttl=120)
-def _distinct(conn_name: str, col: str) -> list:   # conn_name keys the cache per project
-    return [x for x in db.query(
+def _distinct(conn_name: str, col: str, naec: bool) -> list:   # conn_name / naec key the cache
+    return [x for x in db.query(_scoped(
         f"SELECT DISTINCT {col} FROM spools WHERE coalesce(trim({col}::text),'')<>'' "
-        f"ORDER BY 1", ttl=120)[col].tolist()]
+        f"ORDER BY 1", naec), ttl=120)[col].tolist()]
 
 
 @st.cache_data(ttl=30)
-def _all_spools(conn_name: str) -> pd.DataFrame:   # conn_name keys the cache per project
-    return db.query("SELECT * FROM spools", ttl=30)
+def _all_spools(conn_name: str, naec: bool) -> pd.DataFrame:   # conn_name / naec key the cache
+    return db.query(_scoped("SELECT * FROM spools", naec), ttl=30)
 
 
 @st.cache_data(ttl=600, show_spinner="Classifying spools & building exports…")
-def _classify_payload(conn_name: str):
-    """conn_name keys the cache per project. Heavy work (classify + two formatted xlsx workbooks) done once, cached.
+def _classify_payload(conn_name: str, naec: bool):
+    """conn_name and naec key the cache. Heavy work (classify + two formatted xlsx workbooks) done once, cached.
     Cleared by st.cache_data.clear() after any spools import/restore."""
-    df = db.query("SELECT * FROM spools", ttl=600)
+    full = db.query("SELECT * FROM spools", ttl=600)
+    df = db.query(_scoped("SELECT * FROM spools", True), ttl=600) if naec else full
     classified = reports.classify(df)
     preview = classified[[c for c in reports._CLASSIFIED_COLS if c in classified.columns]]
     return (
         reports.summarize(classified),
         preview,
         reports.build_classified_xlsx(df),
-        reports.build_master_xlsx(df),
+        reports.build_master_xlsx(full),      # every scope: it gets re-imported
         int(len(df)),
         datetime.now(MYT),
     )
@@ -4580,7 +4614,7 @@ def _classify_payload(conn_name: str):
 def page_reports() -> None:
     st.header("Classified report & master database")
     _ensure_spool_type(db._conn_name())
-    summary, preview, x_classified, x_master, nrows, built = _classify_payload(db._conn_name())
+    summary, preview, x_classified, x_master, nrows, built = _classify_payload(db._conn_name(), _naec_only())
     n_spools = int(summary["Pipe Spools"].sum()) if not summary.empty else 0
 
     top = st.columns([4, 1], vertical_alignment="center")
@@ -6026,6 +6060,14 @@ _NAV_ICONS = {
 assert (set(_PAGE_FUNCS) == set(PAGE_PERMS) == set(_PAGE_NAMES)
         == {n for g in _NAV_GROUPS.values() for n in g})
 
+# pages whose figures or lists follow the scope switch (see _naec_only)
+_SCOPED_PAGES = {
+    "Overview", "Targets & plan", "Work order summary", "Daily report", "Weekly report",
+    "Monthly report", "Update progress", "QC update", "QR labels", "Delivery",
+    "Classified report & master database",
+}
+assert _SCOPED_PAGES <= set(_PAGE_FUNCS)
+
 _perm = st.session_state.get("permission", "")
 _visible = [p for p in PAGE_PERMS if can_see(p, _perm)] or ["Overview"]
 # only permitted pages are registered, so a URL to anything else can't open
@@ -6098,6 +6140,11 @@ with st.sidebar:
         + "</div></div>",
         unsafe_allow_html=True,
     )
+    if _perm == "all":
+        st.toggle("NAEC scope only", value=True, key="naec_only",
+                  help="On: dashboards, reports and work lists count NAEC joints "
+                       "only. Off: every scope in the database. Only your own view "
+                       "changes; other accounts always see NAEC scope.")
     _c1, _c2 = st.columns([1, 1.15], vertical_alignment="center")
     with _c1:
         _cur = "Dark" if is_dark() else "Light"
@@ -6125,5 +6172,19 @@ with st.sidebar:
             except Exception:
                 pass
             st.rerun()
+
+if pg.title in _SCOPED_PAGES and _naec_only():
+    _hid = db.query(
+        f"""SELECT coalesce(sum(joint_size) FILTER (WHERE {_DOMINANT_SQL}),0)     AS dom,
+                   coalesce(sum(joint_size) FILTER (WHERE NOT {_DOMINANT_SQL}),0) AS unk,
+                   count(*) FILTER (WHERE NOT {_DOMINANT_SQL})                    AS unk_n
+              FROM spools WHERE shop_field='S' AND NOT ({_NAEC_SQL})""", ttl=60).iloc[0]
+    _msg = "NAEC scope only"
+    if _perm == "all" and (float(_hid["dom"]) or int(_hid["unk_n"])):
+        _msg += f" · not counted: Dominant {float(_hid['dom']):,.2f} shop dia-inch"
+        if int(_hid["unk_n"]):
+            _msg += (f", and {int(_hid['unk_n'])} shop joint(s) with no scope marked "
+                     f"({float(_hid['unk']):,.2f})")
+    st.caption(_msg)
 
 pg.run()
