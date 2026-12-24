@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import html
+import json
 import math
 import re
 import time
@@ -305,6 +306,7 @@ _KF_STAGES = {
     "kf_spools": ("scope", "done", "irn", "irn"),
     "kf_ready":  ("paint", "done", "paint", "done"),
     "kf_deliv":  ("paint", "done", "done"),
+    "kf_fab":    ("scope", "scope", "fitup", "weld"),
     "kf_wosum":  ("scope", "hold", "fitup", "weld"),
 }
 _STATIC_CSS += "".join(
@@ -661,7 +663,8 @@ _PAGE_NAMES = [
     "Overview", "Targets & plan", "Work order summary", "Daily report", "Weekly report",
     "Monthly report", "Update progress", "QC update", "Scan & update",
     "Field workers", "QR labels", "Delivery", "Classified report & master database",
-    "QC WCS", "ISO drawings", "Inventory", "Manpower", "Activity", "Data admin", "Users",
+    "QC WCS", "ISO drawings", "Inventory", "Manpower", "Shop fab plan", "Activity",
+    "Data admin", "Users",
 ]
 
 
@@ -712,6 +715,7 @@ PAGE_PERMS = {
     "ISO drawings": [],
     "Inventory": ["Inventory"],
     "Manpower": ["Manpower Report"],
+    "Shop fab plan": [ADMIN],
     "Activity": [ADMIN],
     "Data admin": [ADMIN],
     "Users": [ADMIN],
@@ -1143,6 +1147,8 @@ def page_overview() -> None:
         pct = (val / shop_di) if shop_di else 0
         st.container(key=key).progress(
             min(pct, 1.0), text=f"{label}: {val:,.2f} / {shop_di:,.2f}  ({pct*100:.1f}%)")
+
+    _overview_fab(asof)
 
     # Key figures, grouped. 27 tiles under one heading in rows of 6/5/5/3/3/3/3
     # was a wall to scan - dia-inch totals, rates and spool counts all mixed
@@ -1592,6 +1598,344 @@ def _parse_dates(text: str) -> tuple[set[date], list[str]]:
         except Exception:
             bad.append(s)
     return good, bad
+
+
+# --------------------------------------------- shop fab progress (burndown)
+# One burndown per project: a total, a start and a target date. Planned output is
+# the same dia-inch every working day; rest days and public holidays carry none.
+# The project whose tracking is in this app takes its dates from Targets & plan,
+# so there is one plan and not two, and its total and output from the joints. Any
+# other project (one still to come) is typed in, with its own dates and figures.
+# Names and typed figures are one JSON value in project_settings, which an Excel
+# import - it replaces every spool row - doesn't touch.
+_FAB_KEY = "fab_projects"
+
+
+def _fab_load(cfg: dict) -> list[dict]:
+    try:
+        ps = [p for p in json.loads(cfg.get(_FAB_KEY) or "[]")
+              if isinstance(p, dict) and p.get("id")]
+    except ValueError:
+        return []
+    for p in ps:
+        if p["source"] == "tracking":
+            p.update(start=cfg.get("plan_start"), target=cfg.get("target_date"),
+                     rest=cfg.get("rest", "6"), holidays=cfg.get("holidays") or "")
+    return [p for p in ps if p.get("start") and p.get("target")]
+
+
+def _fab_save(projects: list[dict], action: str, detail: str, plan: dict | None = None) -> None:
+    """`plan`: the Targets & plan values to save with it, for the tracked project."""
+    own = [{k: v for k, v in p.items()
+            if p["source"] != "tracking" or k not in ("start", "target", "rest", "holidays")}
+           for p in projects]
+    db.set_settings({_FAB_KEY: json.dumps(own, separators=(",", ":")), **(plan or {})})
+    _log_edit("Shop fab plan", action, detail)
+    st.cache_data.clear()
+
+
+def _fab_output(p: dict, asof: str) -> tuple[float, dict[str, dict[str, float]]]:
+    """(total dia-inch, {fitup/welding: {date: dia-inch}}) up to `asof`."""
+    if p["source"] == "typed":
+        return float(p.get("total") or 0), {
+            k: {d: float(v[i]) for d, v in (p.get("daily") or {}).items() if d <= asof and v[i]}
+            for i, k in enumerate(("fitup", "welding"))}
+    total = float(_q("SELECT coalesce(sum(joint_size),0) v FROM spools WHERE shop_field='S'",
+                     ttl=30).iloc[0]["v"])
+    out = {}
+    for k in ("fitup", "welding"):
+        x = _q(f"""SELECT substr({k}_date,1,10) AS d, sum(joint_size) AS v FROM spools
+                    WHERE shop_field='S' AND {k}_date ~ '{_ISO}'
+                      AND substr({k}_date,1,10) <= :asof GROUP BY 1""", {"asof": asof}, ttl=30)
+        out[k] = {d: float(v) for d, v in zip(x["d"], x["v"]) if v is not None}
+    return total, out
+
+
+def _fab_burndown(p: dict, asof: date) -> dict | None:
+    """Everything the dashboard shows for one project, as at the end of `asof`.
+    None when the dates give no working day."""
+    start, target = date.fromisoformat(p["start"]), date.fromisoformat(p["target"])
+    rest = {int(x) for x in str(p.get("rest") or "").split(",") if x}
+    hol = _parse_dates(p.get("holidays") or "")[0]
+    total_wd = _wdays(start, target, rest, hol)
+    if total_wd <= 0:
+        return None
+    total, done = _fab_output(p, asof.isoformat())
+    per_day = total / total_wd
+    # work dated before the plan start is already off the balance on day one
+    left = {k: total - sum(v for d, v in done[k].items() if d < p["start"]) for k in done}
+    last = max([target, min(asof, target)] + [date.fromisoformat(d) for k in done for d in done[k]])
+    rows, plan_left = [], total
+    for d in pd.date_range(start, last):
+        d = d.date()
+        works = d <= target and _is_working(d, rest, hol)
+        plan_left = max(plan_left - (per_day if works else 0.0), 0.0)
+        r = {"Date": d, "Day": _WD[d.weekday()],
+             "Note": "Public holiday" if d in hol else "Rest day" if d.weekday() in rest else "",
+             "Plan daily": per_day if works else 0.0, "Plan remaining": plan_left}
+        for k, lab in (("fitup", "Fit-up"), ("welding", "Welding")):
+            v = done[k].get(d.isoformat(), 0.0)
+            left[k] -= v
+            r[f"{lab} daily"] = v if d <= asof else None
+            r[f"{lab} remaining"] = left[k] if d <= asof else None
+        rows.append(r)
+    elapsed = _wdays(start, min(asof, target), rest, hol)
+    remain_wd = _wdays(max(asof + timedelta(days=1), start), target, rest, hol)
+    out = {"total": total, "per_day": per_day, "start": start, "target": target,
+           "total_wd": total_wd, "remain_wd": remain_wd,
+           "planned": min(per_day * elapsed, total), "daily": pd.DataFrame(rows)}
+    for k in ("fitup", "welding"):
+        n = sum(done[k].values())
+        out[k] = {"done": n, "left": max(total - n, 0.0),
+                  "need": max(total - n, 0.0) / remain_wd if remain_wd else None}
+    return out
+
+
+def _fab_chart(b: dict, lab: str, colour: str):
+    d = b["daily"]
+    x = pd.concat([
+        pd.DataFrame({"Date": d["Date"], "Line": "Plan", "di": d["Plan remaining"]}),
+        pd.DataFrame({"Date": d["Date"], "Line": "Actual", "di": d[f"{lab} remaining"]}),
+    ]).dropna(subset=["di"])
+    x["Date"] = pd.to_datetime(x["Date"])
+    x["di"] = x["di"].astype(float)
+    scale = alt.Scale(domain=["Plan", "Actual"], range=["#8aa0bd", colour])
+    return dark_alt(alt.Chart(x).mark_line(point=alt.OverlayMarkDef(size=22)).encode(
+        x=alt.X("Date:T", title=None, axis=alt.Axis(format="%d %b", labelOverlap=True)),
+        y=alt.Y("di:Q", title="Dia-inch remaining", scale=alt.Scale(zero=True)),
+        color=alt.Color("Line:N", title=None, scale=scale,
+                        legend=alt.Legend(orient="bottom")),
+        tooltip=[alt.Tooltip("Date:T", format="%a %d %b %Y"), "Line:N",
+                 alt.Tooltip("di:Q", title="remaining", format=",.2f")],
+    ).properties(height=280, title=f"{lab} burndown"))
+
+
+def _view_only(perm: str) -> bool:
+    """An account that can open reports and nothing more - what a client gets.
+    Anyone who can enter or manage something is the team."""
+    return not ({t.strip() for t in str(perm or "").split(",")}
+                - {"", "view-only", "Generate Reports"})
+
+
+def _overview_fab(asof: date) -> None:
+    """The burndown block on Overview. Nothing at all until it is set up, and
+    view-only (client) accounts get it only for projects opened to them."""
+    client = _view_only(st.session_state.get("permission", ""))
+    ps = [p for p in _fab_load(db.get_settings())
+          if p.get("show", True) and (p.get("client") or not client)]
+    if not ps:
+        return
+    st.subheader("Shop fab progress")
+    p = ps[0]
+    if len(ps) > 1:
+        by_id = {x["id"]: x for x in ps}
+        p = by_id[st.selectbox("Project", list(by_id), key="fab_ov_project",
+                               format_func=lambda i: by_id[i]["name"])]
+    b = _fab_burndown(p, asof)
+    if b is None:
+        st.warning("This plan has no working days between its start and target date.")
+        return
+    if not b["total"]:
+        st.info("No dia-inch in this project yet.")
+        return
+    tok = _TOK_DARK if is_dark() else _TOK_LIGHT
+    m = st.container(key="kf_fab").columns(4)
+    m[0].metric("Total dia-inch", f"{b['total']:,.2f}", border=True)
+    m[1].metric("Target productivity / day", f"{b['per_day']:,.2f}",
+                f"{b['total_wd']} working days", delta_color="off", border=True,
+                help="Total ÷ working days from the plan start to the target date.")
+    for c, k, lab in ((m[2], "fitup", "Fit-up"), (m[3], "welding", "Welding")):
+        gap = b[k]["done"] - b["planned"]
+        c.metric(f"{lab} remaining", f"{b[k]['left']:,.2f}",
+                 "done" if not b[k]["left"] else
+                 "on plan" if abs(gap) < 0.005 else
+                 f"{abs(gap):,.2f} {'behind' if gap < 0 else 'ahead of'} plan",
+                 delta_color="off" if abs(gap) < 0.005 or not b[k]["left"]
+                 else "inverse" if gap < 0 else "normal",
+                 border=True, help=f"{b[k]['done']:,.2f} done, "
+                 f"{b['planned']:,.2f} planned by {asof.isoformat()}.")
+    if not b["fitup"]["left"] and not b["welding"]["left"]:
+        need = "all fit-up and welding done"
+    elif b["remain_wd"]:
+        need = (f"{b['remain_wd']} working days left after {asof:%d %b} · needed per day: "
+                f"fit-up **{b['fitup']['need']:,.1f}**, "
+                f"welding **{b['welding']['need']:,.1f}** dia-inch")
+    else:
+        need = "no working days left"
+    st.caption(f"{p['name']} · {b['start']:%d %b %Y} → target **{b['target']:%d %b %Y}** · {need}")
+    g = st.columns(2)
+    g[0].altair_chart(_fab_chart(b, "Fit-up", tok["st_fitup"]), use_container_width=True)
+    g[1].altair_chart(_fab_chart(b, "Welding", tok["st_weld"]), use_container_width=True)
+    with st.expander("Daily figures"):
+        show_table(b["daily"], f"shop_fab_{p['id']}")
+
+
+def _fab_daily(df: pd.DataFrame) -> tuple[dict, list[str]]:
+    """Typed daily figures -> {date: [fit-up, welding]}, plus what's wrong."""
+    out, bad = {}, []
+    for r in df.to_dict("records"):
+        d, f, w = r.get("Date"), r.get("Fit-up"), r.get("Welding")
+        f, w = (0.0 if v is None or pd.isna(v) else float(v) for v in (f, w))
+        if d is None or pd.isna(d):
+            if f or w:
+                bad.append("a row has dia-inch but no date")
+            continue
+        k = pd.to_datetime(d).date().isoformat()
+        if k in out:
+            bad.append(f"{k} is there twice")
+        if f < 0 or w < 0:
+            bad.append(f"{k} has a figure below zero")
+        if f or w:
+            out[k] = [f, w]
+    return dict(sorted(out.items())), bad
+
+
+def page_fab_plan() -> None:
+    st.header("Shop fab plan")
+    st.caption("Targets behind **Shop fab progress** on Overview, one line per project.")
+    if msg := st.session_state.pop("_fab_msg", None):
+        st.success(msg)
+    cfg = db.get_settings()
+    ps = _fab_load(cfg)
+    if ps:
+        rows = []
+        for p in ps:
+            b = _fab_burndown(p, _today())
+            rows.append({"Project": p["name"], "Start": p["start"], "Target": p["target"],
+                         "Actual from": "Typed" if p["source"] == "typed" else "Tracking",
+                         "Total DI": b["total"] if b else None,
+                         "Target / day": b["per_day"] if b else None,
+                         "Fit-up done": b["fitup"]["done"] if b else None,
+                         "Welding done": b["welding"]["done"] if b else None,
+                         "On Overview": "No" if not p.get("show", True) else
+                                        "Everyone" if p.get("client") else "Team only"})
+        show_table(pd.DataFrame(rows), "shop_fab_plan")
+
+    st.subheader("Add or change a project")
+    by_id = {p["id"]: p for p in ps}
+    pick = st.selectbox("Project", [*by_id, ""], key="fab_pick",
+                        format_func=lambda i: by_id[i]["name"] if i else "＋ New project")
+    cur = by_id.get(pick, {})
+    # one project at most follows the tracking in this app; the others are typed
+    tracked = next((p for p in ps if p["source"] == "tracking" and p["id"] != pick), None)
+    # keyed per project, and per save, so every form opens on the saved values
+    k = f"fab_{pick or 'new'}_{st.session_state.get('_fab_rev', 0)}_"
+    c = st.columns(2)
+    name = c[0].text_input("Project name", cur.get("name", ""), key=k + "name",
+                           placeholder="NAEC-756 Wings")
+    srcs = ["typed"] if tracked else ["tracking", "typed"]
+    src = c[1].selectbox(
+        "Actual from", srcs, key=k + "src",
+        index=srcs.index(cur.get("source", srcs[0])),
+        format_func=lambda v: "This app's tracking" if v == "tracking" else "Figures I type",
+        help="This app's tracking: every shop joint in the app, updated by itself. Figures I "
+             "type: for a project whose tracking isn't in the app yet.")
+    base = cur or ({"start": cfg.get("plan_start"), "target": cfg.get("target_date")}
+                   if src == "tracking" else {})
+    c = st.columns(3)
+    start = c[0].date_input("Start", date.fromisoformat(base["start"]) if base.get("start")
+                            else _today(), key=k + src + "start", format="YYYY-MM-DD")
+    target = c[1].date_input("Target completion",
+                             date.fromisoformat(base["target"]) if base.get("target")
+                             else _today() + timedelta(days=60),
+                             key=k + src + "target", format="YYYY-MM-DD")
+    rest = c[2].multiselect(
+        "Weekly rest days", list(range(7)),
+        [int(x) for x in str(cur.get("rest", cfg.get("rest", "6")) or "").split(",") if x],
+        key=k + "rest", format_func=lambda i: _WD[i])
+    total = None
+    if src == "typed":
+        total = st.number_input("Total dia-inch", min_value=0.0, step=1.0, format="%.2f",
+                                value=float(cur.get("total") or 0), key=k + "total")
+    hol_text = st.text_area(
+        "Public holidays (one date per line, YYYY-MM-DD)",
+        "\n".join(x for x in (cur.get("holidays", cfg.get("holidays")) or "").split(",") if x),
+        key=k + "hol", height=120)
+    show = st.checkbox("Show on Overview", value=cur.get("show", True), key=k + "show")
+    client = st.checkbox("Also show it to view-only accounts, such as a client's",
+                         value=bool(cur.get("client")), key=k + "client", disabled=not show)
+    vo = db.query("SELECT username, permission FROM user_credentials ORDER BY username", ttl=0)
+    vo = [u for u, x in zip(vo["username"], vo["permission"]) if _view_only(x)]
+    st.caption(f"View-only accounts now: {', '.join(vo) or 'none'}")
+    if src == "tracking":
+        st.caption("These dates, rest days and holidays are the ones on **Targets & plan**: "
+                   "changing them here changes them there, and in the reports.")
+    c = st.columns([1, 1, 3])
+    if c[0].button("Save", type="primary", key=k + "save"):
+        hol_set, bad = _parse_dates(hol_text)
+        name = name.strip()
+        new = {"name": name, "source": src, "show": show, "client": client,
+               "start": start.isoformat(), "target": target.isoformat(),
+               "rest": ",".join(map(str, sorted(rest))),
+               "holidays": ",".join(sorted(d.isoformat() for d in hol_set))}
+        if src == "typed":
+            new.update(total=total, daily=cur.get("daily") or {})
+        err = None
+        if not name:
+            err = "Give the project a name."
+        elif any(p["name"].lower() == name.lower() and p["id"] != pick for p in ps):
+            err = "There is already a project with this name."
+        elif bad:
+            err = f"Not valid dates, fix and save again: {', '.join(bad)}"
+        elif target <= start:
+            err = "Target completion must be a date **after** the start."
+        elif _wdays(start, target, set(rest), hol_set) <= 0:
+            err = "There are no working days between the start and the target date."
+        elif src == "typed" and not total:
+            err = "Enter the total dia-inch."
+        if err:
+            st.error(err)
+        else:
+            if cur:
+                new["id"] = pick
+                ps[ps.index(cur)] = new
+            else:
+                n = max([int(i[1:]) for i in by_id if re.fullmatch(r"p\d+", i)] or [0]) + 1
+                new["id"] = f"p{n}"
+                ps.append(new)
+            _fab_save(ps, "Save project", f"{name} · {start} → {target}",
+                      {"plan_start": new["start"], "target_date": new["target"],
+                       "rest": new["rest"], "holidays": new["holidays"]}
+                      if src == "tracking" else None)
+            if src == "tracking":       # that page's form keeps its own copy otherwise
+                for x in ("tp_start", "tp_target", "tp_rest", "tp_hol"):
+                    st.session_state.pop(x, None)
+            st.session_state["_fab_rev"] = st.session_state.get("_fab_rev", 0) + 1
+            st.session_state["_fab_msg"] = f"Saved {name}."
+            st.rerun()
+    if cur:
+        sure = c[2].checkbox("Yes, remove this project from Shop fab progress", key=k + "sure")
+        if c[1].button("Remove", key=k + "del", disabled=not sure):
+            _fab_save([p for p in ps if p["id"] != pick], "Remove project", cur["name"])
+            st.session_state.pop("fab_pick", None)
+            st.session_state["_fab_msg"] = (f"Removed {cur['name']}. Tracking and "
+                                            "Targets & plan are not changed.")
+            st.rerun()
+
+    # ---- typed daily output
+    if cur.get("source") == "typed":
+        st.subheader(f"Daily output: {cur['name']}")
+        d0 = pd.DataFrame([{"Date": date.fromisoformat(d), "Fit-up": v[0], "Welding": v[1]}
+                           for d, v in (cur.get("daily") or {}).items()],
+                          columns=["Date", "Fit-up", "Welding"])
+        d0 = d0.astype({"Fit-up": float, "Welding": float})
+        d0["Date"] = pd.to_datetime(d0["Date"])
+        ed = st.data_editor(
+            d0, num_rows="dynamic", use_container_width=True, hide_index=True, key=k + "daily",
+            column_config={
+                "Date": st.column_config.DateColumn("Date", format="YYYY-MM-DD", required=True),
+                "Fit-up": st.column_config.NumberColumn("Fit-up (dia-inch)", min_value=0.0),
+                "Welding": st.column_config.NumberColumn("Welding (dia-inch)", min_value=0.0)})
+        if st.button("Save daily output", type="primary", key=k + "daily_save"):
+            daily, bad = _fab_daily(ed)
+            if bad:
+                st.error("Fix and save again: " + "; ".join(bad))
+            else:
+                cur["daily"] = daily
+                _fab_save(ps, "Save daily output", f"{cur['name']} · {len(daily)} day(s)")
+                st.session_state["_fab_rev"] = st.session_state.get("_fab_rev", 0) + 1
+                st.session_state["_fab_msg"] = f"Saved {len(daily)} day(s) for {cur['name']}."
+                st.rerun()
 
 
 def page_targets() -> None:
@@ -6044,6 +6388,7 @@ _PAGE_FUNCS = {
     "ISO drawings": page_iso_drawings,
     "Inventory": page_inventory,
     "Manpower": page_manpower,
+    "Shop fab plan": page_fab_plan,
     "Activity": page_activity,
     "Data admin": page_admin,
     "Users": page_users,
@@ -6056,7 +6401,7 @@ _NAV_GROUPS = {
                    "Field workers", "QR labels"],
     "Records":    ["Delivery", "Classified report & master database", "QC WCS",
                    "ISO drawings", "Inventory", "Manpower"],
-    "Admin":      ["Activity", "Data admin", "Users"],
+    "Admin":      ["Shop fab plan", "Activity", "Data admin", "Users"],
 }
 # Material line icons: render the same on every device, unlike emoji
 _NAV_ICONS = {
@@ -6077,6 +6422,7 @@ _NAV_ICONS = {
     "ISO drawings": ":material/architecture:",
     "Inventory": ":material/inventory_2:",
     "Manpower": ":material/groups:",
+    "Shop fab plan": ":material/trending_down:",
     "Activity": ":material/history:",
     "Data admin": ":material/database:",
     "Users": ":material/manage_accounts:",
