@@ -1177,6 +1177,8 @@ def page_overview() -> None:
     r2[3].metric("Welding backlog", f(wo_backlog), border=True,
                  help="Fitted but not welded yet: work the welders can start on now "
                       "(WO fit-up done − WO welding done).")
+    if is_today:                       # a work order has no dated history
+        _overview_wo_left(float(s["wo_fitup_bal"] or 0), asof)
 
     st.subheader("Output (dia-inch)")
     r3 = st.container(key="kf_output").columns(4)
@@ -1803,6 +1805,76 @@ def _overview_fab_charts(p: dict, b: dict) -> None:
     g[1].altair_chart(_fab_chart(b, "Welding", tok["st_weld"]), use_container_width=True)
     with st.expander("Daily figures"):
         show_table(b["daily"], f"shop_fab_{p['id']}")
+
+
+# Working days of issued fit-up at which the card on Overview turns red / amber.
+_WO_LEFT_RED, _WO_LEFT_AMBER = 5, 10
+
+
+def _wo_left(ready: float, need: float | None, no_wo: float, asof: date,
+             rest: set[int], hol: set[date]) -> tuple[str, str, str]:
+    """(level, headline, line under it). `need` is the fit-up dia-inch wanted per
+    working day; None once no working day is left before the target date."""
+    if no_wo < 0.005:
+        return "done", "All remaining fit-up has a WO", f"{ready:,.2f} dia-inch ready to fit up"
+    if ready < 0.005:
+        return "hold", "No issued fit-up left", "Nothing the fitters can start on"
+    if not need:
+        return "hold", f"{ready:,.2f} dia-inch", "The target date has passed, so there is no daily rate"
+    days = ready / need
+    last, n = asof, 0
+    while n < math.ceil(days - 1e-9):
+        last += timedelta(days=1)
+        n += _is_working(last, rest, hol)
+    level = "hold" if days < _WO_LEFT_RED else "fitup" if days < _WO_LEFT_AMBER else "done"
+    # rounded down, so the figure never sits on the other side of a colour limit
+    return (level, f"{math.floor(days * 10 + 1e-9) / 10:,.1f} working days",
+            f"Lasts until {last:%d %b} at {need:,.1f} dia-inch a day")
+
+
+def _overview_wo_left(ready: float, asof: date) -> None:
+    """How long the issued work orders keep the fitters busy. Admin only, and only
+    where Targets & plan has the dates that give the daily rate."""
+    if st.session_state.get("permission", "") != "all":
+        return
+    p = next((x for x in _fab_load(db.get_settings()) if x["source"] == "tracking"), None)
+    b = _fab_burndown(p, asof) if p else None
+    if b is None or not b["fitup"]["left"]:
+        return
+    # `ready` is the WO fit-up balance above it; the rest of the open fit-up is
+    # either in a work order that can't start yet, or in none at all
+    x = _q(f"""SELECT
+          coalesce(sum(joint_size) FILTER (WHERE coalesce(trim(wo_no),'')<>''),0) AS held,
+          coalesce(sum(joint_size) FILTER (WHERE coalesce(trim(wo_no),'')=''),0)  AS no_wo
+        FROM spools
+        WHERE shop_field='S' AND NOT coalesce(fitup_date ~ '{_ISO}', false)
+          AND NOT {_IS_STRAIGHT_SQL}
+          AND NOT (lower(coalesce(status,''))='issued'
+                   AND upper(trim(coalesce(workable,'')))='Y')""", ttl=30).iloc[0]
+    held, no_wo = float(x["held"]), float(x["no_wo"])
+    level, head, sub = _wo_left(
+        ready, b["fitup"]["need"], no_wo, asof,
+        {int(d) for d in str(p.get("rest") or "").split(",") if d},
+        _parse_dates(p.get("holidays") or "")[0])
+    flag = {"hold": "Issue new WO", "fitup": "Prepare new WO", "done": "Enough WO"}[level]
+    cells = "".join(
+        f'<div style="flex:1 1 150px"><div style="font-size:.85rem;color:var(--muted)">{lab}</div>'
+        f'<div style="font-size:1.15rem;font-weight:600;color:var(--text)">{v:,.2f}</div></div>'
+        for lab, v in (("Ready to fit up", ready), ("In a WO, not workable yet", held),
+                       ("No WO yet", no_wo)))
+    st.markdown(
+        f'<div style="background:var(--panel);border:1px solid var(--line);'
+        f'border-left:4px solid var(--st_{level});border-radius:8px;padding:.9rem 1.1rem;'
+        f'margin:.2rem 0 1rem">'
+        f'<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;'
+        f'flex-wrap:wrap"><span style="font-size:.9rem;color:var(--muted)">WO left for fit-up'
+        f'</span><span style="font-size:.8rem;font-weight:600;color:var(--text);'
+        f'border:1px solid var(--st_{level});border-radius:8px;padding:2px 10px">{flag}</span></div>'
+        f'<div style="font-size:1.6rem;font-weight:600;color:var(--ink);margin:.2rem 0 0">{head}</div>'
+        f'<div style="font-size:.85rem;color:var(--muted)">{sub}</div>'
+        f'<div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:.8rem;padding-top:.7rem;'
+        f'border-top:1px solid var(--line)">{cells}</div></div>',
+        unsafe_allow_html=True)
 
 
 def _fab_daily(df: pd.DataFrame) -> tuple[dict, list[str]]:
