@@ -1177,8 +1177,6 @@ def page_overview() -> None:
     r2[3].metric("Welding backlog", f(wo_backlog), border=True,
                  help="Fitted but not welded yet: work the welders can start on now "
                       "(WO fit-up done − WO welding done).")
-    if is_today:                       # a work order has no dated history
-        _overview_wo_left(float(s["wo_fitup_bal"] or 0), asof)
 
     st.subheader("Output (dia-inch)")
     r3 = st.container(key="kf_output").columns(4)
@@ -1557,6 +1555,9 @@ def page_overview() -> None:
                                   "delivered_%": "Delivered %"})
         show_table(mat, "spools_by_material", progress=("Delivered %",))
 
+    if is_today:                       # a work order has no dated history
+        _overview_wo_left(float(s["wo_fitup_bal"] or 0), asof)
+
 
 _WD = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
@@ -1841,7 +1842,7 @@ def _overview_wo_left(ready: float, asof: date) -> None:
     b = _fab_burndown(p, asof) if p else None
     if b is None or not b["fitup"]["left"]:
         return
-    # `ready` is the WO fit-up balance above it; the rest of the open fit-up is
+    # `ready` is the WO fit-up balance on the same page; the rest of the open fit-up is
     # either in a work order that can't start yet, or in none at all
     x = _q(f"""SELECT
           coalesce(sum(joint_size) FILTER (WHERE coalesce(trim(wo_no),'')<>''),0) AS held,
