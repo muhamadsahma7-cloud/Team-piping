@@ -1827,8 +1827,8 @@ def _wo_left(ready: float, need: float | None, no_wo: float, asof: date,
         last += timedelta(days=1)
         n += _is_working(last, rest, hol)
     level = "hold" if days < _WO_LEFT_RED else "fitup" if days < _WO_LEFT_AMBER else "done"
-    # rounded down, so the figure never sits on the other side of a colour limit
-    return (level, f"{math.floor(days * 10 + 1e-9) / 10:,.1f} working days",
+    # whole days, rounded up like the date; the colour goes by the exact figure
+    return (level, f"{n:,} working day{'' if n == 1 else 's'}",
             f"Lasts until {last:%d %b} at {need:,.1f} dia-inch a day")
 
 
@@ -1858,8 +1858,8 @@ def _overview_wo_left(ready: float, asof: date) -> None:
         _parse_dates(p.get("holidays") or "")[0])
     flag = {"hold": "Issue new WO", "fitup": "Prepare new WO", "done": "Enough WO"}[level]
     cells = "".join(
-        f'<div style="flex:1 1 150px"><div style="font-size:.85rem;color:var(--muted)">{lab}</div>'
-        f'<div style="font-size:1.15rem;font-weight:600;color:var(--text)">{v:,.2f}</div></div>'
+        f'<div style="flex:1 1 150px"><div style="font-size:.95rem;color:var(--muted)">{lab}</div>'
+        f'<div style="font-size:1.3rem;font-weight:600;color:var(--text)">{v:,.2f}</div></div>'
         for lab, v in (("Ready to fit up", ready), ("In a WO, not workable yet", held),
                        ("No WO yet", no_wo)))
     st.markdown(
@@ -1867,11 +1867,11 @@ def _overview_wo_left(ready: float, asof: date) -> None:
         f'border-left:4px solid var(--st_{level});border-radius:8px;padding:.9rem 1.1rem;'
         f'margin:.2rem 0 1rem">'
         f'<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;'
-        f'flex-wrap:wrap"><span style="font-size:.9rem;color:var(--muted)">WO left for fit-up'
-        f'</span><span style="font-size:.8rem;font-weight:600;color:var(--text);'
+        f'flex-wrap:wrap"><span style="font-size:1.25rem;font-weight:600;color:var(--ink)">WO left for fit-up'
+        f'</span><span style="font-size:.9rem;font-weight:600;color:var(--text);'
         f'border:1px solid var(--st_{level});border-radius:8px;padding:2px 10px">{flag}</span></div>'
-        f'<div style="font-size:1.6rem;font-weight:600;color:var(--ink);margin:.2rem 0 0">{head}</div>'
-        f'<div style="font-size:.85rem;color:var(--muted)">{sub}</div>'
+        f'<div style="font-size:1.9rem;font-weight:600;line-height:1.25;color:var(--ink);margin:.3rem 0 .1rem">{head}</div>'
+        f'<div style="font-size:1rem;color:var(--muted)">{sub}</div>'
         f'<div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:.8rem;padding-top:.7rem;'
         f'border-top:1px solid var(--line)">{cells}</div></div>',
         unsafe_allow_html=True)
