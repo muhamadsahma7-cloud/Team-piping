@@ -39,6 +39,7 @@ import streamlit as st
 
 import db
 import qr
+import daily_report
 import reports
 import signin
 
@@ -2611,10 +2612,8 @@ def _period_delta(now: float, before: float, dp: int = 2, *, vs: str = "last per
     return f"{gap:+,.{dp}f}{pc} vs {vs}"
 
 
-def _daily_breakdown_chart(s_: str, e_: str, *, rotate: bool = False) -> pd.DataFrame:
-    """The 'Daily fit-up vs welding' bar chart + returns the underlying daily
-    DataFrame (for the on-screen table and Excel export). Shared by Weekly
-    report and Monthly report."""
+def _daily_di(s_: str, e_: str) -> pd.DataFrame:
+    """Fit-up / welding dia-inch, fitters and welders, one row a day."""
     daily = _q(
         """SELECT d::date AS day,
                    coalesce((SELECT sum(joint_size) FROM spools
@@ -2630,6 +2629,14 @@ def _daily_breakdown_chart(s_: str, e_: str, *, rotate: bool = False) -> pd.Data
     daily["day"] = pd.to_datetime(daily["day"])
     for c_ in ("fitup_di", "welding_di", "fitters", "welders"):
         daily[c_] = daily[c_].astype(float)
+    return daily
+
+
+def _daily_breakdown_chart(s_: str, e_: str, *, rotate: bool = False) -> pd.DataFrame:
+    """The 'Daily fit-up vs welding' bar chart + returns the underlying daily
+    DataFrame (for the on-screen table and Excel export). Shared by Weekly
+    report and Monthly report."""
+    daily = _daily_di(s_, e_)
 
     # xOffset needs a discrete axis to band the two bars per day against - on
     # a continuous temporal one (day:T) Vega-Lite's automatic tick placement
@@ -2680,14 +2687,72 @@ def _plan_cfg() -> dict:
     return out
 
 
+def _daily_panel(name: str, stage: str, di: float, joints: int, tgt: float | None, prev: float,
+                 prev_lbl: str, who: str, crew: int, prev_crew: int, live: bool) -> str:
+    """The Fit-up / Welding panel of one day. `live` = the day isn't over yet."""
+    pill, pill_stage, bar = "", "scope", ""
+    if tgt:
+        gap = di - tgt
+        pill, pill_stage = (("Target met", "done") if abs(gap) < 0.005 else
+                            (f"{gap:,.2f} above target", "done") if gap > 0 else
+                            (f"{-gap:,.2f} {'to go today' if live else 'below target'}",
+                             "scope" if live else "hold"))
+        pc = di / tgt * 100
+        bar = ('<div style="height:12px;background:var(--line);border-radius:6px;overflow:hidden;'
+               f'margin:.6rem 0 .35rem"><div style="width:{min(pc, 100):.1f}%;height:12px;'
+               f'background:var(--st_{stage})"></div></div>'
+               f'<div style="font-size:.85rem;color:var(--muted)">{pc:.0f}% of the day\'s target '
+               f'({tgt:,.2f} dia-inch)</div>')
+    rate = lambda d, n: f"{d / n:,.2f}" if n else "—"
+    cells = (_ov_cell("Previous working day", f"{prev:,.2f}", prev_lbl)
+             + _ov_cell(f"{who}s", f"{crew:,}" if crew else "—",
+                        "" if crew else "none in Manpower")
+             + _ov_cell(f"Per {who.lower()}", rate(di, crew),
+                        f"{rate(prev, prev_crew)} on {prev_lbl}" if prev_crew else "dia-inch"))
+    return _ov_card(stage, name, pill, pill_stage,
+                    _ov_big(f"{di:,.2f}", f"dia-inch · {joints:,} joint{'' if joints == 1 else 's'}")
+                    + bar, cells)
+
+
+def _daily_trend(day: date, plan: dict) -> None:
+    """Fit-up and welding of the last seven working days, up to `day`, with the
+    target a day. A rest day shows only if there was work on it."""
+    d = _daily_di((day - timedelta(days=20)).isoformat(), day.isoformat())
+    on = d["day"].map(lambda x: _is_working(x.date(), plan["rest"], plan["holidays"]))
+    d = d[on | (d["fitup_di"] + d["welding_di"] > 0) | (d["day"].dt.date == day)].tail(7)
+    m = d.melt(id_vars="day", value_vars=["fitup_di", "welding_di"], var_name="k", value_name="di")
+    m["k"] = m["k"].map({"fitup_di": "Fit-up", "welding_di": "Welding"})
+    m["lab"] = m["day"].dt.strftime("%a %d %b")
+    tok = _TOK_DARK if is_dark() else _TOK_LIGHT
+    ch = alt.Chart(m).mark_bar(cornerRadiusEnd=3).encode(
+        x=alt.X("lab:O", title=None, sort=d["day"].dt.strftime("%a %d %b").tolist(),
+                axis=alt.Axis(labelAngle=0, labelOverlap=False, labelLimit=60,
+                              labelExpr="split(datum.label, ' ', 2)")),
+        y=alt.Y("di:Q", title="Dia-inch"), xOffset="k:N",
+        color=alt.Color("k:N", title=None, legend=alt.Legend(orient="top"), scale=alt.Scale(
+            domain=["Fit-up", "Welding"], range=[tok["st_fitup"], tok["st_weld"]])),
+        tooltip=[alt.Tooltip("lab:N", title="Day"), alt.Tooltip("k:N", title="Activity"),
+                 alt.Tooltip("di:Q", title="Dia-inch", format=",.2f")])
+    if plan["per_day"]:
+        ch = ch + alt.Chart(pd.DataFrame({"t": [plan["per_day"]]})).mark_rule(
+            strokeDash=[6, 4], strokeWidth=2, color=tok["muted"]).encode(
+            y="t:Q", tooltip=[alt.Tooltip("t:Q", title="Target a day", format=",.2f")])
+    st.subheader("Last 7 working days")
+    st.altair_chart(dark_alt(ch.properties(height=230)), use_container_width=True)
+    if plan["per_day"]:
+        st.caption(f"Dashed line = target a day, {plan['per_day']:,.2f} dia-inch each for "
+                   "fit-up and welding.")
+
+
 def page_daily() -> None:
-    st.header("📆 Daily report")
+    st.header("Daily report")
     _ensure_daily_concerns(db._conn_name())
     _ensure_qr_schema(db._conn_name())       # fitup_by / welding_by / welder_no
 
     today = _today()
     plan = _plan_cfg()
-    c = st.columns([1, 1.4, 2])
+    admin = st.session_state.get("permission", "") == "all"
+    c = st.columns([1, 1.2, 1.8, 1.2], vertical_alignment="center")
     quick = c[0].selectbox("Day", ["Today", "Yesterday", "Custom"],
                            label_visibility="collapsed")
     if quick == "Today":
@@ -2701,10 +2766,12 @@ def page_daily() -> None:
     label = f"{day:%A, %d %b %Y}"
     c[2].markdown(f"### {label}")
     working = _is_working(day, plan["rest"], plan["holidays"])
-    if not working:
-        st.caption("A rest day / holiday under Targets & plan — any work shown is overtime.")
-    if day == today:
-        st.caption("Today isn't over yet — figures are as of now.")
+    # one line on how to read the day; also printed on the Excel
+    note = " ".join(x for x in (
+        "" if working else "Rest day or holiday, so any work shown is overtime.",
+        "The day isn't over yet, so figures are as of now." if day == today else "") if x)
+    if note:
+        st.caption(note)
 
     # compare with the previous WORKING day: against plain "yesterday", every
     # Monday would be measured against an empty Sunday
@@ -2715,89 +2782,8 @@ def page_daily() -> None:
         prev -= timedelta(days=1)
     kf = _period_figures(s, s)
     pf = _period_figures(prev.isoformat(), prev.isoformat())
-    _d = lambda now, before, dp=2: _period_delta(now, before, dp, vs=f"{prev:%a %d %b}")
 
-    st.subheader("Key figures")
-    st.caption(f"Arrows compare with the previous working day ({prev:%A %d %b}).")
-    a = st.columns(4)
-    a[0].metric("Fit-up (dia-inch)", f"{kf['fitup_di']:,.2f}",
-                _d(kf["fitup_di"], pf["fitup_di"]), border=True)
-    a[1].metric("Welding (dia-inch)", f"{kf['welding_di']:,.2f}",
-                _d(kf["welding_di"], pf["welding_di"]), border=True)
-    a[2].metric("Spools completed", f"{int(kf['spools_done']):,}",
-                _d(kf["spools_done"], pf["spools_done"], 0), border=True)
-    a[3].metric("IRN'd (joints)", f"{int(kf['irn_joints']):,}",
-                _d(kf["irn_joints"], pf["irn_joints"], 0), border=True)
-    b = st.columns(4)
-    b[0].metric("Delivered to painting (dia-inch)", f"{kf['paint_di']:,.2f}",
-                _d(kf["paint_di"], pf["paint_di"]), border=True)
-    b[1].metric("Delivered to site (dia-inch)", f"{kf['site_di']:,.2f}",
-                _d(kf["site_di"], pf["site_di"]), border=True)
-    b[2].metric("Fitters", f"{int(kf['fitter_days']):,}",
-                _d(kf["fitter_days"], pf["fitter_days"], 0), border=True,
-                help="From the day's Manpower report.")
-    b[3].metric("Welders", f"{int(kf['welder_days']):,}",
-                _d(kf["welder_days"], pf["welder_days"], 0), border=True,
-                help="From the day's Manpower report.")
-
-    st.subheader("Productivity")
-    _rate = lambda di, n: (di / n) if n else None
-    f_now, f_prev = _rate(kf["fitup_di"], kf["fitter_days"]), _rate(pf["fitup_di"], pf["fitter_days"])
-    w_now, w_prev = _rate(kf["welding_di"], kf["welder_days"]), _rate(pf["welding_di"], pf["welder_days"])
-    p = st.columns(2)
-    p[0].metric("Dia-inch per fitter", f"{f_now:.2f}" if f_now is not None else "—",
-                _d(f_now, f_prev) if (f_now is not None and f_prev is not None) else None,
-                border=True)
-    p[1].metric("Dia-inch per welder", f"{w_now:.2f}" if w_now is not None else "—",
-                _d(w_now, w_prev) if (w_now is not None and w_prev is not None) else None,
-                border=True)
-    if not kf["fitter_days"] and not kf["welder_days"]:
-        st.caption("No Manpower report for this day — log one on **Manpower** to get "
-                   "per-person rates.")
-
-    # ---- the day against the plan's daily target -------------------------
-    st.subheader("Plan vs actual")
-    plan_row = None
-    if plan["per_day"] and plan["start"] <= day <= plan["target"]:
-        tgt = plan["per_day"] if working else 0.0
-        plan_row = pd.DataFrame([
-            {"Metric": m, "Daily target (dia-inch)": round(tgt, 2),
-             "Actual (dia-inch)": round(actual, 2), "Delta": round(actual - tgt, 2),
-             "Status": ("BEHIND" if actual - tgt < -0.01 else "on / ahead of plan")}
-            for m, actual in (("Fit-up", kf["fitup_di"]), ("Welding", kf["welding_di"]))
-        ])
-        st.dataframe(
-            plan_row.style.map(
-                lambda v: "color:#f87171;font-weight:bold" if v == "BEHIND" else "color:#34d399",
-                subset=["Status"]),
-            use_container_width=True, hide_index=True, column_config=num2_cfg(plan_row))
-        st.caption("Daily target = plan scope ÷ working days in the plan — the same "
-                   "Target/day as Targets & plan.")
-    else:
-        st.info("No plan covers this day — set one on **Targets & plan**.")
-
-    # ---- project to date at the end of the day ----------------------------
-    ptd = _project_to_date(s)
-    tot_di = float(ptd["total_di"])
-    sched = _overview_schedule(day)
-    st.subheader("Project to date")
-    q_ = st.columns(4)
-    q_[0].metric("Cumulative fit-up", f"{ptd['fitup_di']:,.2f}",
-                 f"{ptd['fitup_di'] / tot_di * 100:.1f}% of project" if tot_di else None,
-                 delta_color="off", border=True)
-    q_[1].metric("Cumulative welding", f"{ptd['welding_di']:,.2f}",
-                 f"{ptd['welding_di'] / tot_di * 100:.1f}% of project" if tot_di else None,
-                 delta_color="off", border=True)
-    q_[2].metric("Balance welding", f"{tot_di - ptd['welding_di']:,.2f}",
-                 delta_color="off", border=True)
-    wproj = sched["welding"]["proj"] if sched else None
-    q_[3].metric("Projected welding finish",
-                 "Done" if wproj == "done" else f"{wproj:%d %b %Y}" if wproj else "—",
-                 (f"target {sched['target']:%d %b}" if sched else None),
-                 delta_color="off", border=True,
-                 help="Same projection as the Overview's Schedule row, as of this day.")
-
-    # ---- the joints behind the figures -------------------------------------
+    # ---- the joints behind the figures
     jdf = _q(
         """SELECT substr(fitup_date,1,10) = :d AS is_fu,
                   substr(welding_date,1,10) = :d AS is_wd,
@@ -2813,7 +2799,8 @@ def page_daily() -> None:
         {"d": s}, ttl=30)
     rows = []
     for r in jdf.itertuples(index=False):
-        base = {"WO no": r.wo, "ISO DWG NO": r.iso, "Page": r.page, "Spool": r.spool,
+        base = {"WO no": r.wo.removesuffix(".0"),      # an Excel import stores 1 as 1.0
+                "ISO DWG NO": r.iso, "Page": r.page, "Spool": r.spool,
                 "Joint": r.joint, "Size (dia-inch)": float(r.size)}
         if r.is_fu:
             rows.append({"Activity": "Fit-up", **base, "By": r.fitup_by, "Welder no": ""})
@@ -2824,9 +2811,81 @@ def page_daily() -> None:
                                          "Joint", "Size (dia-inch)", "By", "Welder no"])
     n_fu = int((worked["Activity"] == "Fit-up").sum())
     n_wd = int((worked["Activity"] == "Welding").sum())
-    st.subheader("Joints worked")
-    t1, t2 = st.tabs([f"Fit-up ({n_fu})", f"Welding ({n_wd})"])
-    for tab, act in ((t1, "Fit-up"), (t2, "Welding")):
+
+    # ---- fit-up and welding, against the plan's target for the day
+    planned = plan["per_day"] and plan["start"] <= day <= plan["target"] and working
+    tgt = plan["per_day"] if planned else None
+    acts = (("Fit-up", "fitup", "fitup_di", n_fu, "Fitter", "fitter_days"),
+            ("Welding", "weld", "welding_di", n_wd, "Welder", "welder_days"))
+    for c_, (name, stage, di, n, who, crew) in zip(st.columns(2), acts):
+        c_.markdown(_daily_panel(name, stage, kf[di], n, tgt, pf[di], f"{prev:%a %d %b}", who,
+                                 int(kf[crew]), int(pf[crew]), day == today),
+                    unsafe_allow_html=True)
+    if working and not planned:
+        st.caption("No plan covers this day. Set one on **Targets & plan** to see the target.")
+
+    # ---- the rest of the day's output, in one row
+    other = [("Spools completed", kf["spools_done"], pf["spools_done"], "#,##0", "weld"),
+             ("IRN (joints)", kf["irn_joints"], pf["irn_joints"], "#,##0", "irn"),
+             ("To painting (dia-inch)", kf["paint_di"], pf["paint_di"], "#,##0.00", "paint"),
+             ("To site (dia-inch)", kf["site_di"], pf["site_di"], "#,##0.00", "done")]
+    num = lambda v, f: f"{v:,.2f}" if f.endswith(".00") else f"{v:,.0f}"
+    st.markdown('<div class="tp-flow">' + "".join(
+        f'<div style="background:var(--panel);border:1px solid var(--line);'
+        f'border-left:4px solid var(--st_{st_});border-radius:10px;padding:.6rem .9rem">'
+        f'<div style="font-size:.88rem;color:var(--muted)">{a}</div>'
+        f'<div style="font-size:1.4rem;font-weight:600;color:var(--ink)">{num(v, f)}</div>'
+        f'<div style="font-size:.8rem;color:var(--muted)">{num(w, f)} on {prev:%a %d %b}</div></div>'
+        for a, v, w, f, st_ in other) + "</div>", unsafe_allow_html=True)
+
+    # ---- areas of concern
+    st.subheader("Areas of concern")
+    concern_df = db.query(
+        """SELECT date AS "Date", category AS "Category", note AS "Concern",
+                  coalesce(raised_by,'') AS "Raised by"
+             FROM daily_concerns WHERE date = :d ORDER BY category""",
+        {"d": s}, ttl=30)
+    if concern_df.empty:
+        st.caption("No concerns logged for this day. They're logged on **Daily concerns**.")
+    else:
+        st.dataframe(concern_df.drop(columns=["Date"]), use_container_width=True, hide_index=True)
+
+    _daily_trend(day, plan)
+
+    # ---- project to date at the end of the day
+    ptd = _project_to_date(s)
+    tot = float(ptd["total_di"])
+    todate = [("Fit-up", "fitup", float(ptd["fitup_di"])), ("Welding", "weld", float(ptd["welding_di"]))]
+    st.subheader("Project to date")
+    body = "".join(
+        f'<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;'
+        f'margin-top:.6rem;color:var(--ink)"><b>{a} {_pct(v, tot):.1f}%</b>'
+        f'<span style="color:var(--muted)">{v:,.2f} of {tot:,.2f} dia-inch</span></div>'
+        f'<div style="height:10px;background:var(--line);border-radius:6px;margin:.25rem 0">'
+        f'<div style="width:{_pct(v, tot):.1f}%;height:10px;border-radius:6px;'
+        f'background:var(--st_{k})"></div></div>' for a, k, v in todate)
+    cells = "".join(_ov_cell(f"Balance {a.lower()}", f"{tot - v:,.2f}", "dia-inch") for a, _, v in todate)
+    sched = _overview_schedule(day)
+    if sched:
+        cells += _ov_cell("Target date", f"{sched['target']:%d %b %Y}",
+                          f"{sched['remain_wd']} working days left")
+        if admin:                            # a projection is for admins only, as on Overview
+            w = sched["welding"]["proj"]
+            cells += _ov_cell("Projected welding finish", "Done" if w == "done" else
+                              f"{w:%d %b %Y}" if w else "—", "at the average so far")
+    st.markdown(_ov_card("scope", "Shop dia-inch", "", "scope", body, cells), unsafe_allow_html=True)
+
+    # ---- the details: joints, then the same work by group
+    groups = {"By work order": _period_group(s, s, "wo_no", "WO no"),
+              "By batch": _period_group(s, s, "batch_no", "Batch no"),
+              "By area": _period_group(s, s, "area", "Area"),
+              "By line no": _period_group(s, s, "line_no", "Line no")}
+    if not groups["By work order"].empty:
+        groups["By work order"] = groups["By work order"].assign(
+            **{"WO no": lambda x: x["WO no"].astype(str).str.removesuffix(".0")})
+    st.subheader("Details")
+    tabs = st.tabs([f"Fit-up joints ({n_fu})", f"Welding joints ({n_wd})", *groups])
+    for tab, act in zip(tabs, ("Fit-up", "Welding")):
         with tab:
             part = worked[worked["Activity"] == act].drop(columns=["Activity"])
             if act == "Fit-up":
@@ -2835,15 +2894,7 @@ def page_daily() -> None:
                 st.caption(f"No {act.lower()} recorded on this day.")
             else:
                 show_table(part, f"daily_{act.lower()}", money=("Size (dia-inch)",))
-
-    # ---- by work order / batch / area -------------------------------------
-    st.subheader("Activity by group")
-    wo_df = _period_group(s, s, "wo_no", "WO no")
-    batch_df = _period_group(s, s, "batch_no", "Batch no")
-    area_df = _period_group(s, s, "area", "Area")
-    line_df = _period_group(s, s, "line_no", "Line no")
-    g1, g2, g3, g4 = st.tabs(["By work order", "By batch", "By area", "By line no"])
-    for tab, df_g in ((g1, wo_df), (g2, batch_df), (g3, area_df), (g4, line_df)):
+    for tab, df_g in zip(tabs[2:], groups.values()):
         with tab:
             if df_g.empty:
                 st.caption("No activity on this day.")
@@ -2851,53 +2902,19 @@ def page_daily() -> None:
                 st.dataframe(df_g, use_container_width=True, hide_index=True,
                              column_config=num2_cfg(df_g))
 
-    # ---- areas of concern --------------------------------------------------
-    st.subheader("Areas of concern")
-    concern_df = db.query(
-        """SELECT date AS "Date", category AS "Category", note AS "Concern",
-                  coalesce(raised_by,'') AS "Raised by"
-             FROM daily_concerns WHERE date = :d ORDER BY category""",
-        {"d": s}, ttl=30)
-    if concern_df.empty:
-        st.caption("No concerns logged for this day — they're logged on **Daily concerns**.")
-    else:
-        st.dataframe(concern_df, use_container_width=True, hide_index=True)
-
-    st.divider()
-    _vs = lambda now, before, dp=2: f"{now - before:+,.{dp}f}"
-    key_rows = [
-        ("Day", label),
-        ("Compared with", f"{prev:%A %d %b %Y}"),
-        ("Fit-up (dia-inch)", f"{kf['fitup_di']:,.2f}"),
-        ("  vs previous working day", _vs(kf["fitup_di"], pf["fitup_di"])),
-        ("Welding (dia-inch)", f"{kf['welding_di']:,.2f}"),
-        ("  vs previous working day", _vs(kf["welding_di"], pf["welding_di"])),
-        ("Joints fitted", f"{n_fu:,}"),
-        ("Joints welded", f"{n_wd:,}"),
-        ("Spools completed", f"{int(kf['spools_done']):,}"),
-        ("IRN'd (joints)", f"{int(kf['irn_joints']):,}"),
-        ("Delivered to painting (dia-inch)", f"{kf['paint_di']:,.2f}"),
-        ("Delivered to site (dia-inch)", f"{kf['site_di']:,.2f}"),
-        ("Fitters", f"{int(kf['fitter_days']):,}"),
-        ("Welders", f"{int(kf['welder_days']):,}"),
-        ("Concerns logged", f"{len(concern_df):,}"),
-        ("Cumulative fit-up (dia-inch)", f"{ptd['fitup_di']:,.2f}"),
-        ("Cumulative welding (dia-inch)", f"{ptd['welding_di']:,.2f}"),
-        ("Balance welding (dia-inch)", f"{tot_di - ptd['welding_di']:,.2f}"),
-    ]
-    if plan_row is not None:
-        for _, r0 in plan_row.iterrows():
-            key_rows += [(f"{r0['Metric']} daily target (dia-inch)",
-                          f"{r0['Daily target (dia-inch)']:,.2f}"),
-                         (f"{r0['Metric']} status", str(r0["Status"]))]
-    st.download_button(
-        "⬇ Daily report (.xlsx)",
-        data=reports.build_weekly_report_xlsx(label, key_rows, worked, wo_df, batch_df,
-                                              area_df, concern_df, title="DAILY REPORT",
-                                              daily_sheet="Joints worked", line=line_df),
+    name_ = next((p["name"] for p in _fab_load(db.get_settings()) if p["source"] == "tracking"), "")
+    c[3].download_button(
+        "⬇ Excel (A4)",
+        data=daily_report.build(
+            label, name_, note, f"{day:%a %d %b}", f"{prev:%a %d %b}",
+            [{"name": name, "di": float(kf[di]), "joints": n, "target": round(tgt, 2) if tgt else None,
+              "crew": int(kf[crew]), "who": who.lower()} for name, _, di, n, who, crew in acts],
+            [(a, v, w, f) for a, v, w, f, _ in other], [(a, v, tot) for a, _, v in todate],
+            groups, worked, concern_df),
         file_name=f"daily_report_{s}_{reports.stamp()}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
+        type="primary", use_container_width=True,
+        help="First sheet prints on one A4 page. The joints are on the sheets after it.",
     )
 
 

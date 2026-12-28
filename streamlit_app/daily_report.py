@@ -1,0 +1,133 @@
+"""The Daily report as an Excel file. The first sheet is the report itself, laid
+out to print on one A4 page; the sheets after it hold the joints behind it."""
+
+from __future__ import annotations
+
+import io
+from datetime import datetime
+
+import pandas as pd
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+import reports
+
+_BLUE, _GREY, _RED, _GREEN = "1F4E79", "808080", "C00000", "2E7D32"
+_THIN = Side(border_style="thin", color="BFBFBF")
+_BOX = Border(top=_THIN, bottom=_THIN, left=_THIN, right=_THIN)
+_COLS = 7                                    # the page is seven columns, A to G
+
+
+def _table(ws, r: int, title: str, headers: list[str], rows: list[list],
+           fmt: dict[int, str], *, wide_last: bool = False) -> int:
+    """A titled table from row `r`; returns the row after it, with one blank.
+    With `wide_last` the last column runs on to the edge of the page."""
+    last = len(headers)
+    ws.cell(r, 1, title).font = Font(bold=True, size=11, color=_BLUE)
+    r += 1
+    for n, vals in enumerate([headers, *rows]):
+        for j, v in enumerate(vals, 1):
+            c = ws.cell(r, j, v)
+            c.border = _BOX
+            text = wide_last and j == last
+            c.alignment = Alignment(horizontal="left" if j == 1 or text else "center",
+                                    vertical="center", wrap_text=True)
+            if n == 0:
+                c.font = Font(bold=True, color="FFFFFF")
+                c.fill = PatternFill("solid", start_color=_BLUE)
+            else:
+                c.font = Font(bold=j == 1)
+                if j in fmt:
+                    c.number_format = fmt[j]
+        if wide_last:
+            for j in range(last + 1, _COLS + 1):
+                ws.cell(r, j).border = _BOX
+            ws.merge_cells(start_row=r, start_column=last, end_row=r, end_column=_COLS)
+            if n:                            # a merged cell doesn't grow by itself
+                ws.row_dimensions[r].height = 15 * max(1, -(-len(str(vals[-1])) // 55))
+        r += 1
+    return r + 1
+
+
+def build(label: str, project: str, note: str, short: str, prev: str, day: list[dict], other: list[tuple],
+          todate: list[tuple], groups: dict[str, pd.DataFrame], joints: pd.DataFrame,
+          concerns: pd.DataFrame) -> bytes:
+    """short, prev: the day and the working day before it, as column headings.
+    day: one dict each for fit-up and welding. other: (what, on the day, the day before,
+    number format). todate: (activity, done, total). groups: sheet name -> table."""
+    gen = f"Generated {datetime.now(reports.MYT):%Y-%m-%d %H:%M} MYT"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Daily report"
+    for col, w in zip("ABCDEFG", (26, 12, 13, 13, 13, 13, 14)):
+        ws.column_dimensions[col].width = w
+    ws.sheet_view.showGridLines = False
+
+    ws.cell(1, 1, "DAILY REPORT").font = Font(bold=True, size=16, color=_BLUE)
+    ws.cell(2, 1, " · ".join(x for x in (project, label) if x)).font = Font(bold=True, size=12)
+    ws.cell(3, 1, " · ".join(x for x in (note, gen) if x)).font = Font(italic=True, size=9, color=_GREY)
+
+    di, whole = "#,##0.00", "#,##0"
+    has_t = any(x["target"] is not None for x in day)
+    head = (["Output of the day", "Joints", "Dia-inch"]
+            + (["Target", "Above / below"] if has_t else []) + ["Crew", "Per person"])
+    rows = [[x["name"], x["joints"], round(x["di"], 2)]
+            + ([x["target"], None if x["target"] is None else round(x["di"] - x["target"], 2)]
+               if has_t else [])
+            + [f"{x['crew']} {x['who']}{'' if x['crew'] == 1 else 's'}",
+               round(x["di"] / x["crew"], 2) if x["crew"] else "—"] for x in day]
+    top = 5
+    r = _table(ws, top, "FIT-UP AND WELDING", head, rows,
+               {2: whole, 3: di, 4: di, 5: "+#,##0.00;-#,##0.00;0.00", 7: di} if has_t
+               else {2: whole, 3: di, 5: di})
+    if has_t:
+        for i, x in enumerate(day):
+            if x["target"] is not None:
+                c = ws.cell(top + 2 + i, 5)
+                c.font = Font(bold=True, color=_RED if c.value < 0 else _GREEN)
+
+    start = r + 2
+    r = _table(ws, r, "OTHER OUTPUT", ["Item", short, prev],
+               [[a, b, c] for a, b, c, _ in other], {})
+    for i, x in enumerate(other):
+        ws.cell(start + i, 2).number_format = ws.cell(start + i, 3).number_format = x[3]
+
+    r = _table(ws, r, "PROJECT TO DATE (SHOP DIA-INCH)",
+               ["Activity", "Done", "Total", "Done %", "Balance"],
+               [[a, round(d, 2), round(t, 2), (d / t if t else 0), round(t - d, 2)]
+                for a, d, t in todate],
+               {2: di, 3: di, 4: "0.0%", 5: di})
+
+    wo = groups.get("By work order")
+    if wo is not None and not wo.empty:
+        r = _table(ws, r, "BY WORK ORDER (DIA-INCH)", ["WO no", "Fit-up", "Welding"],
+                   [[w, float(a), float(b)]
+                    for w, a, b in wo.itertuples(index=False)], {2: di, 3: di})
+
+    if concerns.empty:
+        ws.cell(r, 1, "AREAS OF CONCERN").font = Font(bold=True, size=11, color=_BLUE)
+        ws.cell(r + 1, 1, "None logged for this day.")
+        r += 2
+    else:
+        r = _table(ws, r, "AREAS OF CONCERN", ["Category", "Raised by", "Concern"],
+                   concerns[["Category", "Raised by", "Concern"]].values.tolist(), {}, wide_last=True)
+
+    ws.print_area = f"A1:G{r}"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.orientation = "portrait"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = ws.page_setup.fitToHeight = 1
+    ws.print_options.horizontalCentered = True
+    ws.page_margins.left = ws.page_margins.right = 0.5
+
+    n = 1
+    for sheet, d in (("Joints worked", joints), *groups.items()):
+        if d is not None and not d.empty:
+            reports._write_report_sheet(wb, sheet, f"{sheet.upper()}  —  {label}", gen, d, index=n)
+            n += 1
+    for ws in wb.worksheets[1:]:             # the lists: page width, as long as they need
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.paperSize, ws.page_setup.fitToHeight = ws.PAPERSIZE_A4, 0
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
