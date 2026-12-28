@@ -663,7 +663,8 @@ _PAGE_NAMES = [
     "Overview", "Targets & plan", "Work order summary", "Daily report", "Weekly report",
     "Monthly report", "Update progress", "QC update", "Scan & update",
     "Field workers", "QR labels", "Delivery", "Classified report & master database",
-    "QC WCS", "ISO drawings", "Inventory", "Manpower", "Shop fab plan", "Activity",
+    "QC WCS", "ISO drawings", "Inventory", "Manpower", "Daily concerns",
+    "Shop fab plan", "Activity",
     "Data admin", "Users",
 ]
 
@@ -715,6 +716,7 @@ PAGE_PERMS = {
     "ISO drawings": [],
     "Inventory": ["Inventory"],
     "Manpower": ["Manpower Report"],
+    "Daily concerns": ["Manpower Report"],     # was the lower half of Manpower: same people
     "Shop fab plan": [ADMIN],
     "Activity": [ADMIN],
     "Data admin": [ADMIN],
@@ -2761,7 +2763,7 @@ def page_daily() -> None:
              FROM daily_concerns WHERE date = :d ORDER BY category""",
         {"d": s}, ttl=30)
     if concern_df.empty:
-        st.caption("No concerns logged for this day — they're logged on **Manpower**.")
+        st.caption("No concerns logged for this day — they're logged on **Daily concerns**.")
     else:
         st.dataframe(concern_df, use_container_width=True, hide_index=True)
 
@@ -5803,7 +5805,7 @@ GATED_TABS = {
     "Scan & update (QR)": {"Shop-floor QR scan (this tab only)": "Field Scan"},
     "Delivery": {"Painting delivery": "Painting Delivery",
                  "Site delivery": "Site Delivery"},
-    "Manpower": {"Manpower entry": "Manpower Report"},
+    "Manpower & Daily concerns": {"Manpower entry": "Manpower Report"},
     "Classified report & master database": {"Classified report & master database": "Generate Reports"},
     "QC WCS": {"QC WCS uploads": "QC WCS"},
     "Inventory": {"Inventory": "Inventory"},
@@ -6370,7 +6372,6 @@ def page_admin() -> None:
 
 def page_manpower() -> None:
     st.header("Manpower reports")
-    _ensure_daily_concerns(db._conn_name())
     perm = st.session_state.get("permission", "")
     can_edit = perm == "all" or "Manpower Report" in perm
 
@@ -6428,9 +6429,14 @@ def page_manpower() -> None:
             st.success(f"Deleted {target}.")
             st.rerun()
 
-    st.divider()
-    st.subheader("Daily concerns")
-    st.caption("Site issues / blockers logged per day — compiled into the Weekly report.")
+
+def page_concerns() -> None:
+    st.header("Daily concerns")
+    _ensure_daily_concerns(db._conn_name())
+    perm = st.session_state.get("permission", "")
+    can_edit = perm == "all" or "Manpower Report" in perm
+    st.caption("Site issues / blockers logged per day — compiled into the Daily, Weekly "
+               "and Monthly reports.")
 
     if can_edit:
         with st.form("concern", clear_on_submit=True):
@@ -6450,7 +6456,7 @@ def page_manpower() -> None:
                     {"d": cdate.isoformat(), "c": ccat, "n": cnote.strip(),
                      "u": st.session_state.get("user")},
                 )
-                _log_edit("Manpower", "Add concern", f"{cdate.isoformat()} · {ccat} · {cnote.strip()}", 1)
+                _log_edit("Daily concerns", "Add concern", f"{cdate.isoformat()} · {ccat} · {cnote.strip()}", 1)
                 st.cache_data.clear()
                 st.success(f"Logged a {ccat.lower()} concern for {cdate.isoformat()}.")
                 st.rerun()
@@ -6475,7 +6481,7 @@ def page_manpower() -> None:
                                    key="concern_del_pick")
             if c2.button("🗑 Delete", key="concern_del_btn", disabled=not ids):
                 db.execute("DELETE FROM daily_concerns WHERE id = :i", {"i": pick_id})
-                _log_edit("Manpower", "Delete concern", label_of.get(pick_id, str(pick_id)), 1)
+                _log_edit("Daily concerns", "Delete concern", label_of.get(pick_id, str(pick_id)), 1)
                 st.cache_data.clear()
                 st.success("Deleted.")
                 st.rerun()
@@ -6506,6 +6512,7 @@ _PAGE_FUNCS = {
     "ISO drawings": page_iso_drawings,
     "Inventory": page_inventory,
     "Manpower": page_manpower,
+    "Daily concerns": page_concerns,
     "Shop fab plan": page_fab_plan,
     "Activity": page_activity,
     "Data admin": page_admin,
@@ -6518,7 +6525,7 @@ _NAV_GROUPS = {
     "Shop floor": ["Update progress", "QC update", "Scan & update",
                    "Field workers", "QR labels"],
     "Records":    ["Delivery", "Classified report & master database", "QC WCS",
-                   "ISO drawings", "Inventory", "Manpower"],
+                   "ISO drawings", "Inventory", "Manpower", "Daily concerns"],
     "Admin":      ["Shop fab plan", "Activity", "Data admin", "Users"],
 }
 # Material line icons: render the same on every device, unlike emoji
@@ -6540,6 +6547,7 @@ _NAV_ICONS = {
     "ISO drawings": ":material/architecture:",
     "Inventory": ":material/inventory_2:",
     "Manpower": ":material/groups:",
+    "Daily concerns": ":material/report:",
     "Shop fab plan": ":material/trending_down:",
     "Activity": ":material/history:",
     "Data admin": ":material/database:",
