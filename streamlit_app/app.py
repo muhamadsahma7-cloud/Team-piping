@@ -109,39 +109,6 @@ def dark_alt(chart):
     )
 
 
-def donut(done: float, total: float, color: str = "#22c55e"):
-    d = is_dark()
-    pct = (done / total * 100) if total else 0
-    src = pd.DataFrame({"cat": ["done", "remaining"],
-                        "val": [done, max(total - done, 0.0)]})
-    arc = (
-        alt.Chart(src).mark_arc(innerRadius=48, outerRadius=72)
-        .encode(theta=alt.Theta("val:Q", stack=True),
-                color=alt.Color("cat:N", legend=None,
-                                scale=alt.Scale(domain=["done", "remaining"],
-                                                range=[color, "#2b3a52" if d else "#e5e9f0"])),
-                tooltip=[alt.Tooltip("cat:N", title=""),
-                         alt.Tooltip("val:Q", title="dia-inch", format=",.1f")])
-    )
-    # one decimal, matching the progress bars underneath; never "100.0%"
-    # while a balance is left (99.96 would round up)
-    shown = min(pct, 99.9) if done < total else pct
-    text = (alt.Chart(pd.DataFrame({"t": [f"{shown:.1f}%"]}))
-            .mark_text(size=22, fontWeight="bold",
-                       color="#e2e8f0" if d else "#1f2933").encode(text="t:N"))
-    return (arc + text).properties(height=180)
-
-
-def donut_block(col, label: str, done: float, total: float, color: str) -> None:
-    col.markdown(
-        f"<div style='text-align:center;line-height:1.25'>"
-        f"<b>{label}</b><br>"
-        f"<span style='color:var(--muted,#94a3b8);font-size:0.85em'>"
-        f"{done:,.0f} / {total:,.0f} dia-inch</span></div>",
-        unsafe_allow_html=True,
-    )
-    col.altair_chart(dark_alt(donut(done, total, color)), use_container_width=True)
-
 st.set_page_config(
     page_title="Team Piping — NAEC Malaysia",
     page_icon=str(_LOGO_PATH) if _LOGO_PATH.exists() else "🛠️",
@@ -299,13 +266,11 @@ body:not(:has(.vega-embed)) #vg-tooltip-element{display:none!important}
 # st.container(key=...) each metric row is built in; position = column.
 _KF_STAGES = {
     "kf_scope":  ("scope", "scope", "hold", "scope"),
-    "kf_wo":     ("scope", "fitup", "weld", "weld"),
-    "kf_sched":  ("weld", "fitup", "weld", "scope"),
-    "kf_output": ("fitup", "weld", "fitup", "weld"),
+        "kf_output": ("fitup", "weld", "fitup", "weld"),
     "kf_rates":  ("fitup", "weld", "fitup", "weld"),
     "kf_spools": ("scope", "done", "irn", "irn"),
     "kf_ready":  ("paint", "done", "paint", "done"),
-    "kf_deliv":  ("paint", "done", "done"),
+    "kf_deliv":  ("paint", "done", "done", "done"),
     "kf_fab":    ("scope", "scope", "fitup", "weld"),
     "kf_wosum":  ("scope", "hold", "fitup", "weld"),
 }
@@ -315,12 +280,13 @@ _STATIC_CSS += "".join(
     for key, stages in _KF_STAGES.items() for i, stage in enumerate(stages, 1)
 )
 
-# Overview progress bars, coloured to match: fill only, the track stays --line
-_STATIC_CSS += "".join(
-    f'.st-key-pg_{k} [data-testid="stProgress"] [role="progressbar"] div:empty'
-    f"{{background:var(--st_{k})}}"
-    for k in ("fitup", "weld", "done")
-)
+# Overview: spool flow boxes in one row with arrows; on a phone they wrap, no arrows
+_STATIC_CSS += """
+.tp-flow{display:flex;flex-wrap:wrap;gap:8px;margin:.2rem 0 1rem}
+.tp-flow>div{flex:1 1 110px}
+.tp-flow>span{align-self:center;color:var(--muted);font-size:1.15rem}
+@media(max-width:900px){.tp-flow>span{display:none}}
+"""
 
 
 _FORCE_TMPL = """
@@ -1076,6 +1042,7 @@ def _overview_schedule(asof: date) -> dict | None:
     planned = min(scope_di / total_wd * elapsed_wd, scope_di)
     out = {"target": target_date, "scope_di": scope_di, "planned_di": planned,
            "remain_wd": _wdays(asof + timedelta(days=1), target_date, rest_s, hol_s)}
+    lag = _weld_lag(cfg, total_wd)
     for k in ("fitup", "welding"):
         done = float(q[k])
         balance = max(scope_di - done, 0.0)
@@ -1093,8 +1060,188 @@ def _overview_schedule(asof: date) -> dict | None:
                     else -_wdays(proj + timedelta(days=1), target_date, rest_s, hol_s))
         else:
             late = None
-        out[k] = {"done": done, "proj": proj, "late": late}
+        out[k] = {"done": done, "proj": proj, "late": late, "rate": achieved,
+                  # where the plan line on the S-curve stands on this date
+                  "curve_di": scope_di * _plan_share(elapsed_wd, total_wd, lag, k == "welding")}
     return out
+
+
+def _ov_cell(label: str, value: str, sub: str = "") -> str:
+    return (f'<div style="flex:1 1 105px"><div style="font-size:.85rem;color:var(--muted)">{label}</div>'
+            f'<div style="font-size:1.15rem;font-weight:600;color:var(--ink)">{value}</div>'
+            f'<div style="font-size:.8rem;color:var(--muted)">{sub}</div></div>')
+
+
+def _ov_card(stage: str, title: str, pill: str, pill_stage: str, body: str, cells: str) -> str:
+    """One Overview panel: title with a pill, a body, and a row of small figures."""
+    pill = (f'<span style="font-size:.85rem;font-weight:600;color:var(--text);'
+            f'border:1px solid var(--st_{pill_stage});border-radius:8px;padding:2px 10px">{pill}</span>'
+            if pill else "")
+    return (f'<div style="background:var(--panel);border:1px solid var(--line);'
+            f'border-left:4px solid var(--st_{stage});border-radius:10px;padding:.9rem 1.1rem;'
+            f'margin:.2rem 0 1rem"><div style="display:flex;justify-content:space-between;'
+            f'align-items:center;gap:10px;flex-wrap:wrap"><span style="font-size:1.15rem;'
+            f'font-weight:600;color:var(--ink)">{title}</span>{pill}</div>{body}'
+            f'<div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:.7rem;padding-top:.7rem;'
+            f'border-top:1px solid var(--line)">{cells}</div></div>')
+
+
+def _ov_big(value: str, sub: str) -> str:
+    return (f'<div style="margin:.35rem 0 .1rem"><span style="font-size:2rem;font-weight:700;'
+            f'color:var(--ink)">{value}</span> <span style="font-size:.95rem;color:var(--muted);'
+            f'margin-left:.4rem">{sub}</span></div>')
+
+
+def _pct(done: float, total: float) -> float:
+    """Share in %, one decimal; never 100 while a balance is left."""
+    v = round(done / total * 100, 1) if total else 0.0
+    return min(v, 99.9) if done < total else v
+
+
+def _overview_progress(k: str, label: str, stage: str, done: float, total: float,
+                       sched: dict | None, admin: bool) -> str:
+    """The Fit-up / Welding panel. The plan mark is the plan line of the S-curve
+    below it on the same date. The projected finish is for admins only."""
+    if sched:
+        done, total = sched[k]["done"], sched["scope_di"]
+    pct, left = _pct(done, total), max(total - done, 0.0)
+    pill, pill_stage, mark, cells = "", "scope", "", ""
+    if sched:
+        plan = sched[k]["curve_di"]
+        pp, gap = min(plan / total * 100, 100.0) if total else 0.0, done - plan
+        pill, pill_stage = (("Done", "done") if not left else
+                            ("On plan", "done") if abs(gap) < 0.005 else
+                            (f"{-gap:,.2f} behind plan", "hold") if gap < 0 else
+                            (f"{gap:,.2f} ahead of plan", "done"))
+        mark = (f'<div style="position:absolute;left:{pp:.1f}%;top:-4px;width:2px;height:20px;'
+                f'background:var(--ink)"></div>')
+        if left:
+            cells += _ov_cell("Needed a day",
+                              f"{left / sched['remain_wd']:,.1f}" if sched["remain_wd"] else "—",
+                              f"dia-inch, to {sched['target']:%d %b}")
+        cells += _ov_cell("Average so far", f"{sched[k]['rate']:,.1f}", "a working day")
+        if admin:
+            d, late = sched[k]["proj"], sched[k]["late"]
+            cells += _ov_cell(
+                "Projected finish",
+                "Done" if d == "done" else "—" if d is None else f"{d:%d %b %Y}",
+                "" if late is None else "on the target date" if late == 0 else
+                f"{abs(late)} working days {'late' if late > 0 else 'early'}")
+        plan_txt = f"Plan {pp:.1f}% ({plan:,.0f} dia-inch)"
+    else:
+        cells = _ov_cell("Remaining", f"{left:,.2f}", "dia-inch")
+        plan_txt = "No plan set"
+    body = (_ov_big(f"{pct:.1f}%", f"{done:,.2f} of {total:,.2f} dia-inch")
+            + '<div style="position:relative;height:12px;background:var(--line);border-radius:6px;'
+              f'margin:.6rem 0 .35rem"><div style="width:{pct:.1f}%;height:12px;border-radius:6px;'
+              f'background:var(--st_{stage})"></div>{mark}</div>'
+              f'<div style="font-size:.85rem;color:var(--muted)">{plan_txt}</div>')
+    return _ov_card(stage, label, pill, pill_stage, body, cells)
+
+
+def _overview_wo_scope(s: pd.Series, asof: date, client: bool) -> None:
+    """How much of the shop scope is in a work order, and what is done of it. A
+    client account isn't told which part of a work order can't start yet."""
+    x = _q(f"""SELECT coalesce(sum(joint_size),0) AS total,
+          coalesce(sum(joint_size) FILTER (WHERE coalesce(trim(wo_no),'')=''),0) AS none,
+          coalesce(sum(joint_size) FILTER (WHERE coalesce(trim(wo_no),'')<>''
+            AND lower(coalesce(status,''))='issued'
+            AND upper(trim(coalesce(workable,'')))='Y'),0) AS ready,
+          coalesce(sum(joint_size) FILTER (WHERE coalesce(trim(wo_no),'')<>''
+            AND fitup_date ~ '{_ISO}' AND substr(fitup_date,1,10) <= :asof),0) AS fitup,
+          coalesce(sum(joint_size) FILTER (WHERE coalesce(trim(wo_no),'')<>''
+            AND welding_date ~ '{_ISO}' AND substr(welding_date,1,10) <= :asof),0) AS welding
+        FROM spools WHERE shop_field='S'""", {"asof": asof.isoformat()}, ttl=30).iloc[0]
+    total, none, ready = float(x["total"]), float(x["none"]), float(x["ready"])
+    inwo, held = total - none, total - none - ready
+    parts = ([("In a work order", inwo, "done")] if client else
+             [("In a WO, workable", ready, "done"), ("In a WO, not workable", held, "hold")])
+    parts.append(("No WO yet", none, "scope"))
+    bar = "".join(f'<div style="width:{v / total * 100 if total else 0:.2f}%;background:var(--st_{c})"></div>'
+                  for _, v, c in parts)
+    key = "".join(f'<span style="white-space:nowrap"><span style="display:inline-block;width:10px;'
+                  f'height:10px;border-radius:3px;background:var(--st_{c});margin-right:6px"></span>'
+                  f'{lab} <b style="color:var(--ink)">{v:,.2f}</b></span>' for lab, v, c in parts)
+    body = (_ov_big(f"{_pct(inwo, total):.1f}%",
+                    f"{inwo:,.2f} of {total:,.2f} dia-inch is in a work order")
+            + f'<div style="display:flex;height:14px;border-radius:6px;overflow:hidden;'
+              f'background:var(--line);margin:.6rem 0 .5rem">{bar}</div>'
+              f'<div style="display:flex;flex-wrap:wrap;gap:6px 18px;font-size:.9rem;'
+              f'color:var(--muted)">{key}</div>')
+    cells = "".join(_ov_cell(a, f"{float(b or 0):,.2f}", c) for a, b, c in (
+        ("Fit-up done", x["fitup"], f"{_pct(float(x['fitup']), inwo):.1f}% of WO scope"),
+        ("Welding done", x["welding"], f"{_pct(float(x['welding']), inwo):.1f}% of WO scope"),
+        ("WO fit-up balance", s["wo_fitup_bal"], "workable, not fitted yet"),
+        ("WO welding balance", s["wo_welding_bal"], "workable, not welded yet"),
+        ("Welding backlog", float(s["wo_fitup_done"] or 0) - float(s["wo_welding_done"] or 0),
+         "fitted, not welded yet")))
+    st.markdown(_ov_card("scope", "Work order scope", "", "scope", body, cells),
+                unsafe_allow_html=True)
+
+
+def _overview_action(s: pd.Series, asof: date) -> None:
+    """What needs somebody today. Admin only."""
+    cfg = db.get_settings()
+    rest = {int(x) for x in str(cfg.get("rest", "6") or "").split(",") if x}
+    hol = _parse_dates(cfg.get("holidays") or "")[0]
+    x = _q(f"""SELECT max(substr(fitup_date,1,10)) FILTER (WHERE fitup_date ~ '{_ISO}')     AS fitup,
+                      max(substr(welding_date,1,10)) FILTER (WHERE welding_date ~ '{_ISO}') AS welding,
+                      coalesce(sum(joint_size) FILTER (WHERE coalesce(trim(wo_no),'')<>''
+                        AND NOT coalesce(fitup_date ~ '{_ISO}', false) AND NOT {_IS_STRAIGHT_SQL}
+                        AND NOT (lower(coalesce(status,''))='issued'
+                                 AND upper(trim(coalesce(workable,'')))='Y')),0)            AS held,
+                      count(*) FILTER (WHERE NOT coalesce(fitup_date ~ '{_ISO}', false))    AS fu_left,
+                      count(*) FILTER (WHERE NOT coalesce(welding_date ~ '{_ISO}', false))  AS wd_left
+                 FROM spools WHERE shop_field='S'""", ttl=30).iloc[0]
+    items = []
+    for lab, last, open_ in (("fit-up", x["fitup"], x["fu_left"]), ("welding", x["welding"], x["wd_left"])):
+        if not last or not open_:
+            continue
+        d = date.fromisoformat(last)
+        n = _wdays(d + timedelta(days=1), asof - timedelta(days=1), rest, hol)   # full days gone by
+        if n:
+            items.append(("hold", f"No {lab} since {d:%d %b}",
+                          f"{n} working day{'' if n == 1 else 's'} with no {lab} recorded"))
+    wait = int(s["wait_irn_paint"] or 0) + int(s["wait_irn_site"] or 0)
+    if wait:
+        old = [int(s[f"{k}_old"]) for k in ("wait_irn_paint", "wait_irn_site")
+               if s[f"{k}_old"] is not None and not pd.isna(s[f"{k}_old"])]
+        items.append(("irn", f"{wait:,} spool{'' if wait == 1 else 's'} waiting for QC IRN",
+                      f"Oldest {max(old)} days since its last weld" if old else "All joints welded"))
+    if float(x["held"]) >= 0.005:
+        items.append(("scope", f"{float(x['held']):,.2f} dia-inch in a WO, not workable",
+                      "Workable is still N on these joints"))
+    st.subheader("Needs action")
+    if not items:
+        st.caption("Nothing is waiting today.")
+        return
+    st.markdown('<div style="display:flex;flex-wrap:wrap;gap:14px;margin:.2rem 0 1rem">' + "".join(
+        f'<div style="flex:1 1 240px;background:var(--panel);border:1px solid var(--line);'
+        f'border-left:4px solid var(--st_{c});border-radius:10px;padding:.7rem 1rem">'
+        f'<div style="font-size:1.02rem;font-weight:600;color:var(--ink)">{a}</div>'
+        f'<div style="font-size:.88rem;color:var(--muted)">{b}</div></div>' for c, a, b in items)
+        + "</div>", unsafe_allow_html=True)
+
+
+def _overview_flow(s: pd.Series) -> None:
+    """Shop spools stage by stage, in one row."""
+    n = lambda k: int(s[k] or 0)
+    tot, wait = n("total_spools"), n("wait_irn_paint") + n("wait_irn_site")
+    box = [("Spools", tot, "shop total", "scope"),
+           ("Welded complete", n("completed_spools"),
+            f"{_pct(n('completed_spools'), tot):.0f}%" if tot else "", "weld"),
+           ("Waiting QC IRN", wait, "", "irn"),
+           ("IRN done, in shop", n("irn_ready_paint") + n("irn_ready_site"), "", "irn"),
+           ("Sent to painting", n("painting_spools"), "", "paint"),
+           ("Delivered to site", n("delivered_spools"), "", "done")]
+    st.subheader("Spool flow (count)")
+    st.markdown('<div class="tp-flow">' + "<span>→</span>".join(
+        f'<div style="background:var(--panel);border:1px solid var(--line);'
+        f'border-top:4px solid var(--st_{c});border-radius:10px;padding:.6rem .5rem;text-align:center">'
+        f'<div style="font-size:.88rem;color:var(--muted)">{a}</div>'
+        f'<div style="font-size:1.5rem;font-weight:600;color:var(--ink)">{v:,}</div>'
+        f'<div style="font-size:.8rem;color:var(--muted)">{b or "&nbsp;"}</div></div>'
+        for a, v, b, c in box) + "</div>", unsafe_allow_html=True)
 
 
 def page_overview() -> None:
@@ -1124,39 +1271,30 @@ def page_overview() -> None:
     f = lambda x: f"{float(x or 0):,.2f}"
 
     shop_di = float(s["shop_di"] or 0)
-    # fitted but not yet welded. This used to be shown as "WO welding
-    # balance", which read as welding left to do (560) when the real
-    # balance was 4,011 - it's the welders' ready backlog, not the balance.
-    wo_backlog = float(s["wo_fitup_done"] or 0) - float(s["wo_welding_done"] or 0)
-    progress = (float(s["welding_done"] or 0) / shop_di * 100) if shop_di else 0
-
     fitup_done = float(s["fitup_done"] or 0)
     welding_done = float(s["welding_done"] or 0)
     delivered_di = float(s["delivered_di"] or 0)
 
+    perm = st.session_state.get("permission", "")
+    admin, client = perm == "all", _view_only(perm)
+    sched = _overview_schedule(asof)
+    if sched and sched["scope_di"] <= 0:
+        sched = None
+    if sched:
+        st.caption(f"Target **{sched['target']:%d %b %Y}** · "
+                   f"{sched['remain_wd']} working days left after {asof:%d %b}")
+
     st.subheader("Progress (shop dia-inch)")
-    # same stage colours as the key-figure cards below: fit-up amber, welding
-    # blue, delivery green. Altair needs real hex, not CSS vars, so read the
-    # active theme's tokens; the bars pick theirs up via _PG_STAGES CSS.
     tok = _TOK_DARK if is_dark() else _TOK_LIGHT
-    dc = st.columns(3)
-    donut_block(dc[0], "Fit-up", fitup_done, shop_di, tok["st_fitup"])
-    donut_block(dc[1], "Welding", welding_done, shop_di, tok["st_weld"])
-    donut_block(dc[2], "Delivery", delivered_di, shop_di, tok["st_done"])
-    for label, val, key in [("Fit-up", fitup_done, "pg_fitup"),
-                            ("Welding", welding_done, "pg_weld"),
-                            ("Delivery", delivered_di, "pg_done")]:
-        pct = (val / shop_di) if shop_di else 0
-        st.container(key=key).progress(
-            min(pct, 1.0), text=f"{label}: {val:,.2f} / {shop_di:,.2f}  ({pct*100:.1f}%)")
+    for c_, (k, lab, stage, done) in zip(st.columns(2), (
+            ("fitup", "Fit-up", "fitup", fitup_done), ("welding", "Welding", "weld", welding_done))):
+        c_.markdown(_overview_progress(k, lab, stage, done, shop_di, sched, admin),
+                    unsafe_allow_html=True)
 
     fab = _overview_fab(asof)
 
-    # Key figures, grouped. 27 tiles under one heading in rows of 6/5/5/3/3/3/3
-    # was a wall to scan - dia-inch totals, rates and spool counts all mixed
-    # together. Same tiles, same order of importance, but split by what they
-    # measure and laid out a consistent 4 across.
-    day_lbl = "Today's" if is_today else asof.isoformat()
+    if admin and is_today:
+        _overview_action(s, asof)
 
     st.subheader("Work scope (dia-inch)")
     r1 = st.container(key="kf_scope").columns(4)
@@ -1166,117 +1304,7 @@ def page_overview() -> None:
                  help="Shop joint_size where status = hold.")
     r1[3].metric("Work order issued", f"{int(s['wo_issued'] or 0):,}", border=True,
                  help="Distinct work orders that are issued and workable.")
-
-    st.subheader("Work order progress (dia-inch)")
-    r2 = st.container(key="kf_wo").columns(4)
-    r2[0].metric("WO total dia-inch", f(s["wo_total_di"]), border=True)
-    r2[1].metric("WO fit-up balance", f(s["wo_fitup_bal"]), border=True,
-                 help="Issued, workable dia-inch with no fit-up date yet. "
-                      "Straight pipe is excluded — it's ready without one.")
-    r2[2].metric("WO welding balance", f(s["wo_welding_bal"]), border=True,
-                 help="Issued, workable dia-inch not welded yet - built the same way "
-                      "as the fit-up balance. Straight pipe is excluded.")
-    r2[3].metric("Welding backlog", f(wo_backlog), border=True,
-                 help="Fitted but not welded yet: work the welders can start on now "
-                      "(WO fit-up done − WO welding done).")
-
-    st.subheader("Output (dia-inch)")
-    r3 = st.container(key="kf_output").columns(4)
-    r3[0].metric(f"{day_lbl} fit-up", f(s["today_fitup"]), border=True)
-    r3[1].metric(f"{day_lbl} welding", f(s["today_welding"]), border=True)
-    r3[2].metric("Fit-up done", f(s["fitup_done"]), border=True,
-                 help="Cumulative, up to the as-of date.")
-    r3[3].metric("Welding done", f(s["welding_done"]), border=True,
-                 help="Cumulative, up to the as-of date.")
-
-    st.subheader("Rates (dia-inch)")
-    r4 = st.container(key="kf_rates").columns(4)
-    r4[0].metric("Avg fit-up / day", f(s["avg_fitup_day"]), border=True)
-    r4[1].metric("Avg welding / day", f(s["avg_welding_day"]), border=True)
-    r4[2].metric("Avg fit-up / fitter", f(s["avg_fitup_fitter"]), border=True)
-    r4[3].metric("Avg welding / welder", f(s["avg_welding_welder"]), border=True)
-
-    tsp = int(s["total_spools"] or 0)
-    csp = int(s["completed_spools"] or 0)
-    dsp = int(s["delivered_spools"] or 0)
-    wip = int(s["wait_irn_paint"] or 0)
-    wis = int(s["wait_irn_site"] or 0)
-    psp = int(s["painting_spools"] or 0)
-    irp = int(s["irn_ready_paint"] or 0)
-    irs = int(s["irn_ready_site"] or 0)
-    srp = int(s["straight_ready_paint"] or 0)
-    srn = int(s["straight_ready_nonpaint"] or 0)
-    ssd = int(s["straight_delivered_site"] or 0)
-    pct = lambda n: (f"{n / tsp * 100:.0f}%" if tsp else None)
-
-    def waited(n: int, key: str) -> str | None:
-        """Share of spools plus how long the queue has been waiting, in
-        calendar days to the as-of date - the count alone hides whether 300
-        spools arrived yesterday or have sat there for a month."""
-        old, avg = s[f"{key}_old"], s[f"{key}_avg"]
-        if not n or old is None or pd.isna(old):
-            return pct(n)
-        return f"{pct(n)} · oldest {int(old)} d, avg {float(avg):.0f} d"
-    # % of straight pipe, not of all spools: the straight-pipe figures count
-    # field-run straight pipe too, which isn't in the shop-only total_spools,
-    # so that denominator could read over 100%. Against straight pipe they're
-    # also mutually exclusive slices, so they read as shares of one whole.
-    stot = int(s["straight_issued"] or 0)
-    spct = lambda n: (f"{n / stot * 100:.0f}% of straight pipe" if stot else None)
-
-    st.subheader("Spool status (count)")
-    a = st.container(key="kf_spools").columns(4)
-    a[0].metric("Total pipe spools", f"{tsp:,}", border=True)
-    a[1].metric("Total completed spools", f"{csp:,}", pct(csp),
-                delta_color="off", border=True)
-    a[2].metric("Waiting for QC IRN — painting", f"{wip:,}", waited(wip, "wait_irn_paint"),
-                delta_color="off", border=True,
-                help="Welded, needs painting (paint status = Yes), no IRN yet. "
-                     "Days waiting count from the spool's last weld.")
-    a[3].metric("Waiting for QC IRN — site delivery", f"{wis:,}", waited(wis, "wait_irn_site"),
-                delta_color="off", border=True,
-                help="Welded, no painting required (paint status ≠ Yes), no IRN yet. "
-                     "Days waiting count from the spool's last weld.")
-
-    st.subheader("Ready to deliver (count)")
-    st.caption("Signed off and still in the shop. The first two are the Delivery "
-               "worklists limited to IRN-complete spools; straight pipe is shown "
-               "separately because it's release-ready without fit-up or welding.")
-    i_ = st.container(key="kf_ready").columns(4)
-    i_[0].metric("IRN done, ready — painting", f"{irp:,}", waited(irp, "irn_ready_paint"),
-                delta_color="off", border=True,
-                help="Every joint IRN'd, needs painting (paint status = Yes), "
-                     "not sent to painting or site yet. Matches the Painting "
-                     "delivery worklist, limited to IRN-complete spools. Days waiting "
-                     "count from the spool's last IRN.")
-    i_[1].metric("IRN done, ready — site", f"{irs:,}", waited(irs, "irn_ready_site"),
-                delta_color="off", border=True,
-                help="Every joint IRN'd and due at site — already sent to painting, "
-                     "or no painting required — but not sent to site yet. Matches "
-                     "the Site delivery worklist, limited to IRN-complete spools. Days "
-                     "waiting count from the spool's last IRN (a painted spool's "
-                     "return from painting isn't recorded).")
-    i_[2].metric("Straight pipe ready — painting", f"{srp:,}", spct(srp),
-                delta_color="off", border=True,
-                help="Straight pipe (Spool type) on an issued work order, needs "
-                     "painting, not yet sent to painting or site.")
-    i_[3].metric("Straight pipe ready — non-painting", f"{srn:,}", spct(srn),
-                delta_color="off", border=True,
-                help="Straight pipe (Spool type) on an issued work order, no "
-                     "painting required, not yet sent to painting or site.")
-
-    st.subheader("Delivered (count)")
-    b = st.container(key="kf_deliv").columns(4)
-    b[0].metric("Delivered to painting shop", f"{psp:,}", pct(psp),
-                delta_color="off", border=True,
-                help="Spools with a painting delivery date (delivery_date).")
-    b[1].metric("Delivered to site", f"{dsp:,}", pct(dsp),
-                delta_color="off", border=True,
-                help="Spools with a site delivery date (site_delivery_date).")
-    b[2].metric("Straight pipe delivered to site", f"{ssd:,}", spct(ssd),
-                delta_color="off", border=True,
-                help="Straight pipe (Spool type) on an issued work order, already "
-                     "has a site delivery date.")
+    _overview_wo_scope(s, asof, client)
 
     st.subheader("Cumulative S-curve (shop dia-inch)")
     sc = _q(
@@ -1342,6 +1370,8 @@ def page_overview() -> None:
 
         title = ("Plan vs fit-up vs welding" if plan_curve is not None
                  else "Cumulative fit-up vs welding")
+        sc_col = {k: c if k == "Plan" else tok["st_fitup" if "it-up" in k else "st_weld"]
+                  for k, (c, _) in _SC_LINES.items()}      # same colours as the panels
         lines = [k for k in _SC_LINES if k in {"Fit-up", "Welding", *sc["k"]}]
         st.altair_chart(
             dark_alt(alt.Chart(sc).mark_line().encode(
@@ -1349,7 +1379,7 @@ def page_overview() -> None:
                 y=alt.Y("Cumulative dia-inch:Q", title="Cumulative dia-inch"),
                 # same field, title and domain: one legend showing colour and dash
                 color=alt.Color("k:N", title="Activity",
-                                scale=alt.Scale(domain=lines, range=[_SC_LINES[k][0] for k in lines])),
+                                scale=alt.Scale(domain=lines, range=[sc_col[k] for k in lines])),
                 strokeDash=alt.StrokeDash(
                     "k:N", title="Activity",
                     scale=alt.Scale(domain=lines, range=[_SC_LINES[k][1] for k in lines])),
@@ -1369,49 +1399,7 @@ def page_overview() -> None:
     if fab:
         _overview_fab_charts(*fab)
 
-    # Schedule against the Targets & plan settings - same formulas as that
-    # page's Plan vs actual table, counted to the as-of date.
-    st.subheader("Schedule")
-    sched = _overview_schedule(asof)
-    r5 = st.container(key="kf_sched").columns(4)
-
-    def _proj(k: str, label: str, col) -> None:
-        d = sched[k] if sched else None
-        if d is None:
-            col.metric(label, "—", border=True, help="Needs a plan on Targets & plan.")
-            return
-        p_, late = d["proj"], d["late"]
-        val = ("Done" if p_ == "done" else "—" if p_ is None else f"{p_:%d %b %Y}")
-        delta = (None if late is None else "on the target date" if late == 0
-                 else f"+{late} working days late" if late > 0
-                 else f"{late} working days early")
-        col.metric(label, val, delta, delta_color="inverse" if late else "off", border=True,
-                   help="Balance ÷ dia-inch achieved per working day so far, counted "
-                        "on in working days from the as-of date (rest days and "
-                        "holidays from Targets & plan). Same as Projected finish there.")
-
-    if sched and sched["scope_di"] > 0:
-        act_pct = sched["welding"]["done"] / sched["scope_di"] * 100
-        plan_pct = sched["planned_di"] / sched["scope_di"] * 100
-        r5[0].metric("Welding vs plan", f"{act_pct:.1f}%",
-                     f"{act_pct - plan_pct:+.1f}% vs plan {plan_pct:.1f}%", border=True,
-                     help="Welded share of the plan scope against the planned share for "
-                          "the as-of date (scope ÷ total working days × working days "
-                          "elapsed) - the Planned to date on Targets & plan.")
-    else:
-        r5[0].metric("Welding progress", f"{progress:.1f}%", "no plan set",
-                     delta_color="off", border=True,
-                     help="Welding done as a share of total shop dia-inch. Set a plan "
-                          "on Targets & plan to compare it against.")
-    _proj("fitup", "Projected fit-up finish", r5[1])
-    _proj("welding", "Projected welding finish", r5[2])
-    if sched:
-        r5[3].metric("Target completion", f"{sched['target']:%d %b %Y}",
-                     f"{sched['remain_wd']} working days left", delta_color="off",
-                     border=True)
-    else:
-        r5[3].metric("Target completion", "—", border=True,
-                     help="Set one on Targets & plan.")
+    _overview_flow(s)
 
     def breakdown(dims: str | tuple[str, ...], labels: str | tuple[str, ...],
                   *, spool_counts: bool = True,
@@ -1494,7 +1482,7 @@ def page_overview() -> None:
     _mny = ("dia_inch", "fitup_di", "fitup_bal", "welding_di", "welding_bal")
     st.subheader("Breakdown")
     st.caption("Shop spools only · `spool_done` = every joint welded by the as-of date "
-               "(ties to *Total completed spools* above).")
+               "(ties to *Welded complete* above).")
     t1, t2, t3, t_ln, t4, t5 = st.tabs(
         ["By work order", "By batch no", "By area", "By line no",
          "By size & material", "Pipe spools by material"])
@@ -1560,6 +1548,109 @@ def page_overview() -> None:
     if is_today:                       # a work order has no dated history
         _overview_wo_left(float(s["wo_fitup_bal"] or 0), asof)
 
+    with st.expander("All figures: output, rates, spools, straight pipe"):
+        day_lbl = "Today's" if is_today else asof.isoformat()
+
+        st.markdown("**Output (dia-inch)**")
+        r3 = st.container(key="kf_output").columns(4)
+        r3[0].metric(f"{day_lbl} fit-up", f(s["today_fitup"]), border=True)
+        r3[1].metric(f"{day_lbl} welding", f(s["today_welding"]), border=True)
+        r3[2].metric("Fit-up done", f(s["fitup_done"]), border=True,
+                     help="Cumulative, up to the as-of date.")
+        r3[3].metric("Welding done", f(s["welding_done"]), border=True,
+                     help="Cumulative, up to the as-of date.")
+
+        st.markdown("**Rates (dia-inch)**")
+        r4 = st.container(key="kf_rates").columns(4)
+        r4[0].metric("Avg fit-up / day", f(s["avg_fitup_day"]), border=True)
+        r4[1].metric("Avg welding / day", f(s["avg_welding_day"]), border=True)
+        r4[2].metric("Avg fit-up / fitter", f(s["avg_fitup_fitter"]), border=True)
+        r4[3].metric("Avg welding / welder", f(s["avg_welding_welder"]), border=True)
+
+        tsp = int(s["total_spools"] or 0)
+        csp = int(s["completed_spools"] or 0)
+        dsp = int(s["delivered_spools"] or 0)
+        wip = int(s["wait_irn_paint"] or 0)
+        wis = int(s["wait_irn_site"] or 0)
+        psp = int(s["painting_spools"] or 0)
+        irp = int(s["irn_ready_paint"] or 0)
+        irs = int(s["irn_ready_site"] or 0)
+        srp = int(s["straight_ready_paint"] or 0)
+        srn = int(s["straight_ready_nonpaint"] or 0)
+        ssd = int(s["straight_delivered_site"] or 0)
+        pct = lambda n: (f"{n / tsp * 100:.0f}%" if tsp else None)
+
+        def waited(n: int, key: str) -> str | None:
+            """Share of spools plus how long the queue has been waiting, in
+            calendar days to the as-of date - the count alone hides whether 300
+            spools arrived yesterday or have sat there for a month."""
+            old, avg = s[f"{key}_old"], s[f"{key}_avg"]
+            if not n or old is None or pd.isna(old):
+                return pct(n)
+            return f"{pct(n)} · oldest {int(old)} d, avg {float(avg):.0f} d"
+        # % of straight pipe, not of all spools: the straight-pipe figures count
+        # field-run straight pipe too, which isn't in the shop-only total_spools,
+        # so that denominator could read over 100%. Against straight pipe they're
+        # also mutually exclusive slices, so they read as shares of one whole.
+        stot = int(s["straight_issued"] or 0)
+        spct = lambda n: (f"{n / stot * 100:.0f}% of straight pipe" if stot else None)
+
+        st.markdown("**Spool status (count)**")
+        a = st.container(key="kf_spools").columns(4)
+        a[0].metric("Total pipe spools", f"{tsp:,}", border=True)
+        a[1].metric("Total completed spools", f"{csp:,}", pct(csp),
+                    delta_color="off", border=True)
+        a[2].metric("Waiting for QC IRN — painting", f"{wip:,}", waited(wip, "wait_irn_paint"),
+                    delta_color="off", border=True,
+                    help="Welded, needs painting (paint status = Yes), no IRN yet. "
+                         "Days waiting count from the spool's last weld.")
+        a[3].metric("Waiting for QC IRN — site delivery", f"{wis:,}", waited(wis, "wait_irn_site"),
+                    delta_color="off", border=True,
+                    help="Welded, no painting required (paint status ≠ Yes), no IRN yet. "
+                         "Days waiting count from the spool's last weld.")
+
+        st.markdown("**Ready to deliver (count)**")
+        st.caption("Signed off and still in the shop. The first two are the Delivery "
+                   "worklists limited to IRN-complete spools; straight pipe is shown "
+                   "separately because it's release-ready without fit-up or welding.")
+        i_ = st.container(key="kf_ready").columns(4)
+        i_[0].metric("IRN done, ready — painting", f"{irp:,}", waited(irp, "irn_ready_paint"),
+                    delta_color="off", border=True,
+                    help="Every joint IRN'd, needs painting (paint status = Yes), "
+                         "not sent to painting or site yet. Matches the Painting "
+                         "delivery worklist, limited to IRN-complete spools. Days waiting "
+                         "count from the spool's last IRN.")
+        i_[1].metric("IRN done, ready — site", f"{irs:,}", waited(irs, "irn_ready_site"),
+                    delta_color="off", border=True,
+                    help="Every joint IRN'd and due at site — already sent to painting, "
+                         "or no painting required — but not sent to site yet. Matches "
+                         "the Site delivery worklist, limited to IRN-complete spools. Days "
+                         "waiting count from the spool's last IRN (a painted spool's "
+                         "return from painting isn't recorded).")
+        i_[2].metric("Straight pipe ready — painting", f"{srp:,}", spct(srp),
+                    delta_color="off", border=True,
+                    help="Straight pipe (Spool type) on an issued work order, needs "
+                         "painting, not yet sent to painting or site.")
+        i_[3].metric("Straight pipe ready — non-painting", f"{srn:,}", spct(srn),
+                    delta_color="off", border=True,
+                    help="Straight pipe (Spool type) on an issued work order, no "
+                         "painting required, not yet sent to painting or site.")
+
+        st.markdown("**Delivered (count)**")
+        b = st.container(key="kf_deliv").columns(4)
+        b[0].metric("Delivered to painting shop", f"{psp:,}", pct(psp),
+                    delta_color="off", border=True,
+                    help="Spools with a painting delivery date (delivery_date).")
+        b[1].metric("Delivered to site", f"{dsp:,}", pct(dsp),
+                    delta_color="off", border=True,
+                    help="Spools with a site delivery date (site_delivery_date).")
+        b[2].metric("Straight pipe delivered to site", f"{ssd:,}", spct(ssd),
+                    delta_color="off", border=True,
+                    help="Straight pipe (Spool type) on an issued work order, already "
+                         "has a site delivery date.")
+        b[3].metric("Delivered dia-inch", f(delivered_di), border=True,
+                    help="Shop dia-inch on joints with a site delivery date.")
+
 
 _WD = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
@@ -1598,10 +1689,10 @@ def _s_curve(t: float) -> float:
     return t * t * (3 - 2 * t)
 
 
-# S-curve lines on Overview: colour, dash. A plan takes its activity's colour.
+# S-curve lines on Overview: colour, dash. A line with no colour takes its stage's.
 _SC_LINES = {"Plan": ("#8aa0bd", [5, 4]),
-             "Plan fit-up": ("#5ea0ff", [5, 4]), "Fit-up": ("#5ea0ff", [1, 0]),
-             "Plan welding": ("#34d399", [5, 4]), "Welding": ("#34d399", [1, 0])}
+             "Plan fit-up": ("", [5, 4]), "Fit-up": ("", [1, 0]),
+             "Plan welding": ("", [5, 4]), "Welding": ("", [1, 0])}
 
 
 def _weld_lag(cfg: dict, total_wd: int) -> int:
@@ -1760,6 +1851,9 @@ def _overview_fab(asof: date) -> tuple[dict, dict] | None:
           if p.get("show", True) and (p.get("client") or not client)]
     if not ps:
         return None
+    if len(ps) == 1 and ps[0]["source"] == "tracking":     # its figures are the panels above
+        b = _fab_burndown(ps[0], asof)
+        return (ps[0], b) if b and b["total"] else None
     st.subheader("Shop fab progress")
     p = ps[0]
     if len(ps) > 1:
@@ -1802,6 +1896,8 @@ def _overview_fab(asof: date) -> tuple[dict, dict] | None:
 
 def _overview_fab_charts(p: dict, b: dict) -> None:
     st.subheader("Burndown (shop dia-inch)")
+    st.caption("The plan here is a straight line, the same dia-inch every working day. "
+               "The S-curve plan above starts slower, so the two differ until the target date.")
     tok = _TOK_DARK if is_dark() else _TOK_LIGHT
     g = st.columns(2)
     g[0].altair_chart(_fab_chart(b, "Fit-up", tok["st_fitup"]), use_container_width=True)
