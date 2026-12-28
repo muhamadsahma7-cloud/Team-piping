@@ -1,5 +1,5 @@
-"""The Daily report as an Excel file. The first sheet is the report itself, laid
-out to print on one A4 page; the sheets after it hold the joints behind it."""
+"""The Daily, Weekly and Monthly report as an Excel file. The first sheet is the
+report itself, laid out to print on one A4 page; the lists are on the sheets after it."""
 
 from __future__ import annotations
 
@@ -49,45 +49,45 @@ def _table(ws, r: int, title: str, headers: list[str], rows: list[list],
     return r + 1
 
 
-def build(label: str, project: str, note: str, short: str, prev: str, day: list[dict], other: list[tuple],
-          todate: list[tuple], groups: dict[str, pd.DataFrame], joints: pd.DataFrame,
-          concerns: pd.DataFrame) -> bytes:
-    """short, prev: the day and the working day before it, as column headings.
-    day: one dict each for fit-up and welding. other: (what, on the day, the day before,
-    number format). todate: (activity, done, total). groups: sheet name -> table."""
+def build(title: str, label: str, project: str, *, note: str, heads: tuple[str, str],
+          acts: list[dict], other: list[tuple], todate: list[tuple],
+          concerns: pd.DataFrame | None, sheets: dict[str, pd.DataFrame]) -> bytes:
+    """heads: column headings of the period and the one before it. acts: a dict each
+    for fit-up and welding; crew is None for a client's copy. other: (what, now,
+    before, number format). todate: (activity, done, total). concerns: None leaves
+    the section out. sheets: sheet name -> list."""
     gen = f"Generated {datetime.now(reports.MYT):%Y-%m-%d %H:%M} MYT"
     wb = Workbook()
     ws = wb.active
-    ws.title = "Daily report"
+    ws.title = title.capitalize()
     for col, w in zip("ABCDEFG", (26, 12, 13, 13, 13, 13, 14)):
         ws.column_dimensions[col].width = w
     ws.sheet_view.showGridLines = False
 
-    ws.cell(1, 1, "DAILY REPORT").font = Font(bold=True, size=16, color=_BLUE)
+    ws.cell(1, 1, title).font = Font(bold=True, size=16, color=_BLUE)
     ws.cell(2, 1, " · ".join(x for x in (project, label) if x)).font = Font(bold=True, size=12)
     ws.cell(3, 1, " · ".join(x for x in (note, gen) if x)).font = Font(italic=True, size=9, color=_GREY)
 
     di, whole = "#,##0.00", "#,##0"
-    has_t = any(x["target"] is not None for x in day)
-    head = (["Output of the day", "Joints", "Dia-inch"]
-            + (["Target", "Above / below"] if has_t else []) + ["Crew", "Per person"])
+    planned, crew = any(x["plan"] > 0.005 for x in acts), acts[0]["crew"] is not None
+    head = (["Output", "Joints", "Dia-inch"] + (["Plan", "Above / below"] if planned else [])
+            + (["Crew", "Per person"] if crew else []))
     rows = [[x["name"], x["joints"], round(x["di"], 2)]
-            + ([x["target"], None if x["target"] is None else round(x["di"] - x["target"], 2)]
-               if has_t else [])
-            + [f"{x['crew']} {x['who']}{'' if x['crew'] == 1 else 's'}",
-               round(x["di"] / x["crew"], 2) if x["crew"] else "—"] for x in day]
+            + ([round(x["plan"], 2), round(x["di"] - x["plan"], 2)] if planned else [])
+            + ([x["crew"], round(x["per"], 2) if x["per"] is not None else "—"] if crew else [])
+            for x in acts]
+    fmt = {2: whole, 3: di, len(head): di}
+    if planned:
+        fmt |= {4: di, 5: "+#,##0.00;-#,##0.00;0.00"}
     top = 5
-    r = _table(ws, top, "FIT-UP AND WELDING", head, rows,
-               {2: whole, 3: di, 4: di, 5: "+#,##0.00;-#,##0.00;0.00", 7: di} if has_t
-               else {2: whole, 3: di, 5: di})
-    if has_t:
-        for i, x in enumerate(day):
-            if x["target"] is not None:
-                c = ws.cell(top + 2 + i, 5)
-                c.font = Font(bold=True, color=_RED if c.value < 0 else _GREEN)
+    r = _table(ws, top, "FIT-UP AND WELDING", head, rows, fmt)
+    if planned:
+        for i in range(len(acts)):
+            c = ws.cell(top + 2 + i, 5)
+            c.font = Font(bold=True, color=_RED if c.value < 0 else _GREEN)
 
     start = r + 2
-    r = _table(ws, r, "OTHER OUTPUT", ["Item", short, prev],
+    r = _table(ws, r, "OTHER OUTPUT", ["Item", *heads],
                [[a, b, c] for a, b, c, _ in other], {})
     for i, x in enumerate(other):
         ws.cell(start + i, 2).number_format = ws.cell(start + i, 3).number_format = x[3]
@@ -98,19 +98,24 @@ def build(label: str, project: str, note: str, short: str, prev: str, day: list[
                 for a, d, t in todate],
                {2: di, 3: di, 4: "0.0%", 5: di})
 
-    wo = groups.get("By work order")
+    wo = sheets.get("By work order")
     if wo is not None and not wo.empty:
         r = _table(ws, r, "BY WORK ORDER (DIA-INCH)", ["WO no", "Fit-up", "Welding"],
                    [[w, float(a), float(b)]
                     for w, a, b in wo.itertuples(index=False)], {2: di, 3: di})
 
-    if concerns.empty:
+    if concerns is None:                     # a client's copy
+        pass
+    elif concerns.empty:
         ws.cell(r, 1, "AREAS OF CONCERN").font = Font(bold=True, size=11, color=_BLUE)
-        ws.cell(r + 1, 1, "None logged for this day.")
+        ws.cell(r + 1, 1, "None logged.")
         r += 2
     else:
-        r = _table(ws, r, "AREAS OF CONCERN", ["Category", "Raised by", "Concern"],
-                   concerns[["Category", "Raised by", "Concern"]].values.tolist(), {}, wide_last=True)
+        many = concerns["Date"].nunique() > 1
+        rows = [[f"{x['Category']}, {x['Date'][8:]}/{x['Date'][5:7]}" if many else x["Category"],
+                 x["Raised by"], x["Concern"]] for x in concerns.astype(str).to_dict("records")]
+        r = _table(ws, r, "AREAS OF CONCERN", ["Category", "Raised by", "Concern"], rows, {},
+                   wide_last=True)
 
     ws.print_area = f"A1:G{r}"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
@@ -121,7 +126,7 @@ def build(label: str, project: str, note: str, short: str, prev: str, day: list[
     ws.page_margins.left = ws.page_margins.right = 0.5
 
     n = 1
-    for sheet, d in (("Joints worked", joints), *groups.items()):
+    for sheet, d in (*sheets.items(), ("Areas of concern", concerns)):
         if d is not None and not d.empty:
             reports._write_report_sheet(wb, sheet, f"{sheet.upper()}  —  {label}", gen, d, index=n)
             n += 1

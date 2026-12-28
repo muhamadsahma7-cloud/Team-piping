@@ -39,7 +39,7 @@ import streamlit as st
 
 import db
 import qr
-import daily_report
+import report_xlsx
 import reports
 import signin
 
@@ -794,6 +794,18 @@ def _log_edit(page: str, action: str, detail: str = "", rows: int | None = None)
         pass
 
 
+def _notice(msg: str) -> None:
+    """A message for after a save. The save reruns the page to show the new data,
+    which wipes anything put up before it, so this waits for the next run: the
+    end of this file shows it, once."""
+    st.session_state["_notice"] = msg
+
+
+def _wo_txt(x):
+    """A WO number as people write it. An Excel import stores 1 as '1.0'."""
+    return re.sub(r"(\d)\.0(?!\d)", r"\1", x) if isinstance(x, str) else x
+
+
 def _ekey(p, s_, j=None) -> str:
     """Short joint/spool label for edit_log details: 'pg 2 · SP-01 · J3'."""
     return f"pg {p} · {s_}" + (f" · J{j}" if j is not None else "")
@@ -1463,6 +1475,8 @@ def page_overview() -> None:
                 extra_cols += ["spool_delivered", "spool_balance_to_deliver"]
         for cc in ("joints", "dia_inch", "fitup_di", "welding_di"):
             d[cc] = d[cc].astype(float)
+        if "wo_no" in labs:
+            d["wo_no"] = d["wo_no"].map(_wo_txt)
         di = d["dia_inch"].where(d["dia_inch"] > 0)
         d["fitup_bal"] = (d["dia_inch"] - d["fitup_di"]).round(2)
         d["welding_bal"] = (d["dia_inch"] - d["welding_di"]).round(2)
@@ -1565,8 +1579,9 @@ def page_overview() -> None:
         r4 = st.container(key="kf_rates").columns(4)
         r4[0].metric("Avg fit-up / day", f(s["avg_fitup_day"]), border=True)
         r4[1].metric("Avg welding / day", f(s["avg_welding_day"]), border=True)
-        r4[2].metric("Avg fit-up / fitter", f(s["avg_fitup_fitter"]), border=True)
-        r4[3].metric("Avg welding / welder", f(s["avg_welding_welder"]), border=True)
+        if not client:                 # crew figures are the team's own
+            r4[2].metric("Avg fit-up / fitter", f(s["avg_fitup_fitter"]), border=True)
+            r4[3].metric("Avg welding / welder", f(s["avg_welding_welder"]), border=True)
 
         tsp = int(s["total_spools"] or 0)
         csp = int(s["completed_spools"] or 0)
@@ -2211,7 +2226,7 @@ def page_targets() -> None:
                           f"scope {scope} · rest days {','.join(map(str, rest)) or 'none'} · "
                           f"{len(hol_set)} holiday(s) · welding {int(weld_lag)} day(s) behind")
                 st.cache_data.clear()
-                st.success("Plan saved.")
+                _notice("Plan saved.")
                 st.rerun()
 
     st.caption(
@@ -2265,12 +2280,13 @@ def page_targets() -> None:
                f"(weekly rest: {', '.join(_WD[i] for i in sorted(rest_s)) or 'none'}; "
                f"{hol_in_window} public holiday(s) in window)")
 
+    lag = _weld_lag({"weld_lag": weld_lag}, total_wd)
     rows, charts = [], {}
     for name, col in [("Fit-up", "fitup_date"), ("Welding", "welding_date")]:
         sdf = series(col)
         done = float(sdf["di"].sum())
         balance = max(scope_di - done, 0.0)
-        planned_to_date = min(planned_per_day * elapsed_wd, scope_di)
+        planned_to_date = scope_di * _plan_share(elapsed_wd, total_wd, lag, name == "Welding")
         delay = planned_to_date - done
         required_now = balance / remain_wd if remain_wd > 0 else float("nan")
         achieved = done / elapsed_wd if elapsed_wd > 0 else 0.0
@@ -2285,7 +2301,7 @@ def page_targets() -> None:
             "Scope": round(scope_di, 2),
             "Done": round(done, 2),
             "Balance": round(balance, 2),
-            "Target/day": round(planned_per_day, 2),
+            "Average plan/day": round(planned_per_day, 2),
             "Required/day now": None if remain_wd == 0 else round(required_now, 2),
             "Achieved/day": round(achieved, 2),
             "Planned to date": round(planned_to_date, 2),
@@ -2293,7 +2309,7 @@ def page_targets() -> None:
             "Projected finish": proj,
             "Status": "BEHIND" if delay > 0.01 else "on track",
         })
-        charts[name] = (sdf, planned_per_day)
+        charts[name] = sdf
 
     rep = pd.DataFrame(rows)
     _num = [c for c in rep.columns if pd.api.types.is_numeric_dtype(rep[c])]
@@ -2306,16 +2322,16 @@ def page_targets() -> None:
         use_container_width=True, hide_index=True,
         column_config={c: st.column_config.NumberColumn(c, format="%.2f") for c in _num},
     )
-    planned_today = float(rep["Planned to date"].iloc[0])   # same for both disciplines
-    st.caption(f"Planned qty as of today ({today.isoformat()}) = "
-               f"Target/day × elapsed working days = "
-               f"{planned_per_day:,.2f} × {elapsed_wd} = **{planned_today:,.2f}** dia-inch")
-    b = st.columns(3)
-    b[0].metric("Planned qty as of today (dia-inch)", f"{planned_today:,.2f}", border=True)
+    st.caption(f"Planned to date is the S-curve plan at the end of {today:%d %b %Y}, the same plan "
+               "line as on Overview and in the reports: a slow start, faster in the middle"
+               + (f", with welding {lag} working day(s) behind fit-up." if lag else "."))
+    b = st.columns(4)
     for i, r in rep.iterrows():
-        b[i + 1].metric(f"{r['Discipline']} delay qty (dia-inch)",
-                        f"{r['Delay qty']:,.2f}", r["Status"],
-                        delta_color="inverse", border=True)
+        b[2 * i].metric(f"{r['Discipline']} planned to date (dia-inch)",
+                        f"{r['Planned to date']:,.2f}", border=True)
+        b[2 * i + 1].metric(f"{r['Discipline']} delay qty (dia-inch)",
+                            f"{r['Delay qty']:,.2f}", r["Status"],
+                            delta_color="inverse", border=True)
 
     # ---- recovery plan : hold the target date, find the catch-up rate ----
     st.subheader("Recovery plan — hold the target date")
@@ -2407,13 +2423,12 @@ def page_targets() -> None:
 
     end = max(target_date, today)
     idx = pd.date_range(plan_start, end, freq="D")
-    for name, (sdf, ppd) in charts.items():
+    for name, sdf in charts.items():
         with st.expander(f"{name}: planned vs actual vs recovery"):
             act = (sdf.assign(dt=pd.to_datetime(sdf["dt"])).set_index("dt")["di"]
                    .reindex(idx, fill_value=0).cumsum())
             planned = [scope_di * _plan_share(_wdays(plan_start, min(x.date(), target_date),
-                                                     rest_s, hol_s), total_wd,
-                                              _weld_lag({"weld_lag": weld_lag}, total_wd),
+                                                     rest_s, hol_s), total_wd, lag,
                                               name == "Welding")
                       for x in idx]
             frame = {"Planned": planned, "Actual": act.values}
@@ -2600,18 +2615,6 @@ def _period_group(s_: str, e_: str, dim: str, label_: str) -> pd.DataFrame:
                              "welding_di": "Welding (dia-inch)"})
 
 
-def _period_delta(now: float, before: float, dp: int = 2, *, vs: str = "last period") -> str | None:
-    """st.metric delta vs the same figure in the previous period. Streamlit
-    reads the sign off the string for the arrow/colour, so keep the +/-."""
-    if not now and not before:
-        return None                       # nothing either period - no arrow
-    gap = now - before
-    if abs(gap) < 10 ** -dp:
-        return f"same as {vs}"
-    pc = f" ({gap / before * 100:+,.0f}%)" if before else ""
-    return f"{gap:+,.{dp}f}{pc} vs {vs}"
-
-
 def _daily_di(s_: str, e_: str) -> pd.DataFrame:
     """Fit-up / welding dia-inch, fitters and welders, one row a day."""
     daily = _q(
@@ -2632,116 +2635,192 @@ def _daily_di(s_: str, e_: str) -> pd.DataFrame:
     return daily
 
 
-def _daily_breakdown_chart(s_: str, e_: str, *, rotate: bool = False) -> pd.DataFrame:
-    """The 'Daily fit-up vs welding' bar chart + returns the underlying daily
-    DataFrame (for the on-screen table and Excel export). Shared by Weekly
-    report and Monthly report."""
-    daily = _daily_di(s_, e_)
-
-    # xOffset needs a discrete axis to band the two bars per day against - on
-    # a continuous temporal one (day:T) Vega-Lite's automatic tick placement
-    # doesn't line up with the offset bands, and at typical chart widths it
-    # draws two ticks per day ("Mon 21  Mon 21  Tue 22  Tue 22 ..."). Ordinal,
-    # with an explicit sort so Fri doesn't alphabetise before Mon.
-    melt = daily.melt(id_vars="day", value_vars=["fitup_di", "welding_di"],
-                      var_name="metric", value_name="di")
-    melt["metric"] = melt["metric"].map({"fitup_di": "Fit-up", "welding_di": "Welding"})
-    melt["day_label"] = melt["day"].dt.strftime("%a %d")
-    day_order = daily["day"].dt.strftime("%a %d").tolist()
-    x_axis = alt.Axis(labelAngle=-60) if rotate else alt.Axis()
-    chart = alt.Chart(melt).mark_bar().encode(
-        x=alt.X("day_label:O", title=None, sort=day_order, axis=x_axis),
-        y=alt.Y("di:Q", title="Dia-inch"),
-        xOffset="metric:N",
-        color=alt.Color("metric:N", title=None,
-                        scale=alt.Scale(domain=["Fit-up", "Welding"],
-                                        range=["#5ea0ff", "#22c55e"])),
-        tooltip=[alt.Tooltip("day:T", title="Day", format="%a %d %b"),
-                 "metric:N", alt.Tooltip("di:Q", format=",.2f")],
-    ).properties(height=260, title="Daily fit-up vs welding")
-    st.altair_chart(dark_alt(chart), use_container_width=True)
-    return daily
-
-
 def _plan_cfg() -> dict:
-    """Rest days, holidays and the per-day planned dia-inch from Targets &
-    plan (per_day is None when no plan is set). Same parsing the Weekly /
-    Monthly plan-vs-actual uses."""
+    """The plan from Targets & plan, for the Daily, Weekly and Monthly report:
+    rest days, holidays and, when a plan is set, its dates, scope and lag."""
     cfg = db.get_settings()
     _rr = cfg.get("rest")
     rest_s = set(int(x) for x in _rr.split(",") if x) if _rr is not None else {6}
     hol_s, _ = _parse_dates(cfg.get("holidays") or "")
-    out = {"rest": rest_s, "holidays": hol_s, "per_day": None}
+    out = {"rest": rest_s, "holidays": hol_s, "total_wd": 0}
     if cfg.get("plan_start") and cfg.get("target_date"):
         out["start"] = pd.to_datetime(cfg["plan_start"]).date()
         out["target"] = pd.to_datetime(cfg["target_date"]).date()
         scope_where = ("AND lower(coalesce(status,''))='issued' "
                        "AND upper(trim(coalesce(workable,'')))='Y'"
                        if cfg.get("scope", "issued") == "issued" else "")
-        scope_di = float(_q(
+        out["scope_di"] = float(_q(
             f"SELECT coalesce(sum(joint_size),0) v FROM spools WHERE shop_field='S' {scope_where}",
             ttl=60).iloc[0]["v"])
-        total_wd = _wdays(out["start"], out["target"], rest_s, hol_s)
-        if total_wd > 0:
-            out["per_day"] = scope_di / total_wd
+        out["total_wd"] = _wdays(out["start"], out["target"], rest_s, hol_s)
+        out["lag"] = _weld_lag(cfg, out["total_wd"])
     return out
 
 
-def _daily_panel(name: str, stage: str, di: float, joints: int, tgt: float | None, prev: float,
-                 prev_lbl: str, who: str, crew: int, prev_crew: int, live: bool) -> str:
-    """The Fit-up / Welding panel of one day. `live` = the day isn't over yet."""
+def _plan_between(plan: dict, a: date, b: date) -> dict[str, float]:
+    """Planned dia-inch from `a` to `b` inclusive: the rise of the S-curve plan
+    over those days, so days, weeks and months add up to the plan on Overview.
+    Zero on rest days and outside the plan."""
+    if plan["total_wd"] <= 0:
+        return {"fitup_di": 0.0, "welding_di": 0.0}
+    days = lambda d: _wdays(plan["start"], min(d, plan["target"]), plan["rest"], plan["holidays"])
+    n0, n1 = days(a - timedelta(days=1)), days(b)
+    share = lambda n, weld: _plan_share(n, plan["total_wd"], plan["lag"], weld)
+    return {k: plan["scope_di"] * (share(n1, w) - share(n0, w))
+            for k, w in (("fitup_di", False), ("welding_di", True))}
+
+
+# --------------------------------------------- Daily, Weekly and Monthly report
+# One layout, built from the pieces below. `team` is False for an account that
+# can only open reports (a client's): it gets no crew figures and no concerns.
+_REPORT_ACTS = (("Fit-up", "fitup", "fitup_di", "Fitter", "fitter_days"),
+                ("Welding", "weld", "welding_di", "Welder", "welder_days"))
+
+
+def _report_panel(name: str, stage: str, di: float, joints: int, plan_di: float,
+                  plan_lbl: str, live: bool, cells: str) -> str:
+    """The Fit-up / Welding panel: output against the plan. `live` = one day that
+    isn't over yet, so what is missing is still to do and not behind."""
     pill, pill_stage, bar = "", "scope", ""
-    if tgt:
-        gap = di - tgt
-        pill, pill_stage = (("Target met", "done") if abs(gap) < 0.005 else
-                            (f"{gap:,.2f} above target", "done") if gap > 0 else
-                            (f"{-gap:,.2f} {'to go today' if live else 'below target'}",
-                             "scope" if live else "hold"))
-        pc = di / tgt * 100
+    if plan_di > 0.005:
+        gap = di - plan_di
+        pill, pill_stage = (("On plan", "done") if abs(gap) < 0.005 else
+                            (f"{gap:,.2f} above plan", "done") if gap > 0 else
+                            (f"{-gap:,.2f} to go today", "scope") if live else
+                            (f"{-gap:,.2f} below plan", "hold"))
+        pc = di / plan_di * 100
         bar = ('<div style="height:12px;background:var(--line);border-radius:6px;overflow:hidden;'
                f'margin:.6rem 0 .35rem"><div style="width:{min(pc, 100):.1f}%;height:12px;'
                f'background:var(--st_{stage})"></div></div>'
-               f'<div style="font-size:.85rem;color:var(--muted)">{pc:.0f}% of the day\'s target '
-               f'({tgt:,.2f} dia-inch)</div>')
-    rate = lambda d, n: f"{d / n:,.2f}" if n else "—"
-    cells = (_ov_cell("Previous working day", f"{prev:,.2f}", prev_lbl)
-             + _ov_cell(f"{who}s", f"{crew:,}" if crew else "—",
-                        "" if crew else "none in Manpower")
-             + _ov_cell(f"Per {who.lower()}", rate(di, crew),
-                        f"{rate(prev, prev_crew)} on {prev_lbl}" if prev_crew else "dia-inch"))
+               f'<div style="font-size:.85rem;color:var(--muted)">{pc:.0f}% of the plan for '
+               f'{plan_lbl} ({plan_di:,.2f} dia-inch)</div>')
     return _ov_card(stage, name, pill, pill_stage,
                     _ov_big(f"{di:,.2f}", f"dia-inch · {joints:,} joint{'' if joints == 1 else 's'}")
                     + bar, cells)
 
 
-def _daily_trend(day: date, plan: dict) -> None:
-    """Fit-up and welding of the last seven working days, up to `day`, with the
-    target a day. A rest day shows only if there was work on it."""
-    d = _daily_di((day - timedelta(days=20)).isoformat(), day.isoformat())
-    on = d["day"].map(lambda x: _is_working(x.date(), plan["rest"], plan["holidays"]))
-    d = d[on | (d["fitup_di"] + d["welding_di"] > 0) | (d["day"].dt.date == day)].tail(7)
+def _report_other(kf: pd.Series, pf: pd.Series, prev_lbl: str) -> list[tuple]:
+    """The rest of the output in one row; returns it for the Excel."""
+    other = [("Spools completed", kf["spools_done"], pf["spools_done"], "#,##0", "weld"),
+             ("IRN (joints)", kf["irn_joints"], pf["irn_joints"], "#,##0", "irn"),
+             ("To painting (dia-inch)", kf["paint_di"], pf["paint_di"], "#,##0.00", "paint"),
+             ("To site (dia-inch)", kf["site_di"], pf["site_di"], "#,##0.00", "done")]
+    num = lambda v, f: f"{v:,.2f}" if f.endswith(".00") else f"{v:,.0f}"
+    st.markdown('<div class="tp-flow">' + "".join(
+        f'<div style="background:var(--panel);border:1px solid var(--line);'
+        f'border-left:4px solid var(--st_{st_});border-radius:10px;padding:.6rem .9rem">'
+        f'<div style="font-size:.88rem;color:var(--muted)">{a}</div>'
+        f'<div style="font-size:1.4rem;font-weight:600;color:var(--ink)">{num(v, f)}</div>'
+        f'<div style="font-size:.8rem;color:var(--muted)">{prev_lbl}: {num(w, f)}</div></div>'
+        for a, v, w, f, st_ in other) + "</div>", unsafe_allow_html=True)
+    return [(a, v, w, f) for a, v, w, f, _ in other]
+
+
+def _report_concerns(s: str, e: str, when: str, team: bool) -> pd.DataFrame | None:
+    """Areas of concern, drawn and returned. None for a client's account."""
+    if not team:
+        return None
+    df = db.query(
+        """SELECT date AS "Date", category AS "Category", note AS "Concern",
+                  coalesce(raised_by,'') AS "Raised by"
+             FROM daily_concerns WHERE date BETWEEN :s AND :e
+            ORDER BY date, category""", {"s": s, "e": e}, ttl=30)
+    st.subheader("Areas of concern")
+    if df.empty:
+        st.caption(f"No concerns logged for {when}. They're logged on **Daily concerns**.")
+    else:
+        st.dataframe(df.drop(columns=["Date"]) if s == e else df,
+                     use_container_width=True, hide_index=True)
+        if s != e:
+            st.caption("By category: " + ", ".join(
+                f"{k} ({n})" for k, n in df["Category"].value_counts().items()))
+    return df
+
+
+def _report_bars(d: pd.DataFrame, plan: dict) -> None:
+    """Fit-up and welding day by day, each bar with the plan of that day."""
     m = d.melt(id_vars="day", value_vars=["fitup_di", "welding_di"], var_name="k", value_name="di")
+    m["plan"] = [_plan_between(plan, x.date(), x.date())[k] for x, k in zip(m["day"], m["k"])]
     m["k"] = m["k"].map({"fitup_di": "Fit-up", "welding_di": "Welding"})
     m["lab"] = m["day"].dt.strftime("%a %d %b")
     tok = _TOK_DARK if is_dark() else _TOK_LIGHT
-    ch = alt.Chart(m).mark_bar(cornerRadiusEnd=3).encode(
+    base = alt.Chart(m).encode(
         x=alt.X("lab:O", title=None, sort=d["day"].dt.strftime("%a %d %b").tolist(),
                 axis=alt.Axis(labelAngle=0, labelOverlap=False, labelLimit=60,
                               labelExpr="split(datum.label, ' ', 2)")),
-        y=alt.Y("di:Q", title="Dia-inch"), xOffset="k:N",
-        color=alt.Color("k:N", title=None, legend=alt.Legend(orient="top"), scale=alt.Scale(
-            domain=["Fit-up", "Welding"], range=[tok["st_fitup"], tok["st_weld"]])),
+        xOffset="k:N",
         tooltip=[alt.Tooltip("lab:N", title="Day"), alt.Tooltip("k:N", title="Activity"),
-                 alt.Tooltip("di:Q", title="Dia-inch", format=",.2f")])
-    if plan["per_day"]:
-        ch = ch + alt.Chart(pd.DataFrame({"t": [plan["per_day"]]})).mark_rule(
-            strokeDash=[6, 4], strokeWidth=2, color=tok["muted"]).encode(
-            y="t:Q", tooltip=[alt.Tooltip("t:Q", title="Target a day", format=",.2f")])
-    st.subheader("Last 7 working days")
+                 alt.Tooltip("di:Q", title="Dia-inch", format=",.2f"),
+                 alt.Tooltip("plan:Q", title="Plan", format=",.2f")])
+    ch = base.mark_bar(cornerRadiusEnd=3).encode(
+        y=alt.Y("di:Q", title="Dia-inch"),
+        color=alt.Color("k:N", title=None, legend=alt.Legend(orient="top"), scale=alt.Scale(
+            domain=["Fit-up", "Welding"], range=[tok["st_fitup"], tok["st_weld"]])))
+    if m["plan"].gt(0).any():
+        ch = ch + base.transform_filter("datum.plan > 0").mark_tick(
+            thickness=2, color=tok["muted"]).encode(y="plan:Q")
     st.altair_chart(dark_alt(ch.properties(height=230)), use_container_width=True)
-    if plan["per_day"]:
-        st.caption(f"Dashed line = target a day, {plan['per_day']:,.2f} dia-inch each for "
-                   "fit-up and welding.")
+    if m["plan"].gt(0).any():
+        st.caption("The short lines are the plan for each day, from the S-curve on Overview.")
+
+
+def _report_todate(day: date, admin: bool, extra: str = "") -> list[tuple]:
+    """How far the whole job is at the end of `day`: (activity, done, total)."""
+    ptd = _project_to_date(day.isoformat())
+    tot = float(ptd["total_di"])
+    todate = [("Fit-up", "fitup", float(ptd["fitup_di"])), ("Welding", "weld", float(ptd["welding_di"]))]
+    st.subheader("Project to date")
+    body = "".join(
+        f'<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;'
+        f'margin-top:.6rem;color:var(--ink)"><b>{a} {_pct(v, tot):.1f}%</b>'
+        f'<span style="color:var(--muted)">{v:,.2f} of {tot:,.2f} dia-inch</span></div>'
+        f'<div style="height:10px;background:var(--line);border-radius:6px;margin:.25rem 0">'
+        f'<div style="width:{_pct(v, tot):.1f}%;height:10px;border-radius:6px;'
+        f'background:var(--st_{k})"></div></div>' for a, k, v in todate)
+    cells = "".join(_ov_cell(f"Balance {a.lower()}", f"{tot - v:,.2f}", "dia-inch") for a, _, v in todate)
+    sched = _overview_schedule(day)
+    if sched:
+        cells += _ov_cell("Target date", f"{sched['target']:%d %b %Y}",
+                          f"{sched['remain_wd']} working days left")
+        if admin:                            # a projection is for admins only, as on Overview
+            w = sched["welding"]["proj"]
+            cells += _ov_cell("Projected welding finish", "Done" if w == "done" else
+                              f"{w:%d %b %Y}" if w else "—", "at the average so far")
+    st.markdown(_ov_card("scope", "Shop dia-inch", "", "scope", body, cells + extra),
+                unsafe_allow_html=True)
+    return [(a, v, tot) for a, _, v in todate]
+
+
+def _report_groups(s: str, e: str) -> dict[str, pd.DataFrame]:
+    """The same output by work order, batch, area and line."""
+    out = {lab: _period_group(s, e, dim, head) for lab, dim, head in (
+        ("By work order", "wo_no", "WO no"), ("By batch", "batch_no", "Batch no"),
+        ("By area", "area", "Area"), ("By line no", "line_no", "Line no"))}
+    wo = out["By work order"]
+    if not wo.empty:
+        out["By work order"] = wo.assign(**{"WO no": wo["WO no"].map(_wo_txt)})
+    return out
+
+
+def _report_group_tabs(tabs: list, groups: dict[str, pd.DataFrame], when: str) -> None:
+    for tab, df_g in zip(tabs, groups.values()):
+        with tab:
+            if df_g.empty:
+                st.caption(f"No activity {when}.")
+            else:
+                st.dataframe(df_g, use_container_width=True, hide_index=True,
+                             column_config=num2_cfg(df_g))
+
+
+def _report_download(slot, title: str, label: str, fname: str, **parts) -> None:
+    """The Excel button, at the top of the page. The first sheet is one A4 page."""
+    name = next((p["name"] for p in _fab_load(db.get_settings()) if p["source"] == "tracking"), "")
+    slot.download_button(
+        "⬇ Excel (A4)", data=report_xlsx.build(title, label, name, **parts),
+        file_name=f"{fname}_{reports.stamp()}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary", use_container_width=True,
+        help="First sheet prints on one A4 page. The lists are on the sheets after it.")
 
 
 def page_daily() -> None:
@@ -2751,7 +2830,8 @@ def page_daily() -> None:
 
     today = _today()
     plan = _plan_cfg()
-    admin = st.session_state.get("permission", "") == "all"
+    perm = st.session_state.get("permission", "")
+    team = not _view_only(perm)
     c = st.columns([1, 1.2, 1.8, 1.2], vertical_alignment="center")
     quick = c[0].selectbox("Day", ["Today", "Yesterday", "Custom"],
                            label_visibility="collapsed")
@@ -2780,6 +2860,7 @@ def page_daily() -> None:
         if _is_working(prev, plan["rest"], plan["holidays"]):
             break
         prev -= timedelta(days=1)
+    prev_lbl = f"{prev:%a %d %b}"
     kf = _period_figures(s, s)
     pf = _period_figures(prev.isoformat(), prev.isoformat())
 
@@ -2799,7 +2880,7 @@ def page_daily() -> None:
         {"d": s}, ttl=30)
     rows = []
     for r in jdf.itertuples(index=False):
-        base = {"WO no": r.wo.removesuffix(".0"),      # an Excel import stores 1 as 1.0
+        base = {"WO no": _wo_txt(r.wo),
                 "ISO DWG NO": r.iso, "Page": r.page, "Spool": r.spool,
                 "Joint": r.joint, "Size (dia-inch)": float(r.size)}
         if r.is_fu:
@@ -2809,83 +2890,42 @@ def page_daily() -> None:
                          "Welder no": r.welder_no})
     worked = pd.DataFrame(rows, columns=["Activity", "WO no", "ISO DWG NO", "Page", "Spool",
                                          "Joint", "Size (dia-inch)", "By", "Welder no"])
-    n_fu = int((worked["Activity"] == "Fit-up").sum())
-    n_wd = int((worked["Activity"] == "Welding").sum())
+    n = {a: int((worked["Activity"] == a).sum()) for a in ("Fit-up", "Welding")}
 
-    # ---- fit-up and welding, against the plan's target for the day
-    planned = plan["per_day"] and plan["start"] <= day <= plan["target"] and working
-    tgt = plan["per_day"] if planned else None
-    acts = (("Fit-up", "fitup", "fitup_di", n_fu, "Fitter", "fitter_days"),
-            ("Welding", "weld", "welding_di", n_wd, "Welder", "welder_days"))
-    for c_, (name, stage, di, n, who, crew) in zip(st.columns(2), acts):
-        c_.markdown(_daily_panel(name, stage, kf[di], n, tgt, pf[di], f"{prev:%a %d %b}", who,
-                                 int(kf[crew]), int(pf[crew]), day == today),
+    # ---- fit-up and welding, against the plan for the day
+    tgt = _plan_between(plan, day, day)
+    acts = []
+    for c_, (name, stage, di, who, crew) in zip(st.columns(2), _REPORT_ACTS):
+        now, was = int(kf[crew]), int(pf[crew])
+        cells = _ov_cell("Previous working day", f"{pf[di]:,.2f}", prev_lbl)
+        if team:
+            cells += (_ov_cell(f"{who}s", f"{now:,}" if now else "—",
+                               "" if now else "none in Manpower")
+                      + _ov_cell(f"Per {who.lower()}", f"{kf[di] / now:,.2f}" if now else "—",
+                                 f"{pf[di] / was:,.2f} on {prev_lbl}" if was else "dia-inch"))
+        c_.markdown(_report_panel(name, stage, kf[di], n[name], tgt[di], "the day", day == today, cells),
                     unsafe_allow_html=True)
-    if working and not planned:
-        st.caption("No plan covers this day. Set one on **Targets & plan** to see the target.")
+        acts.append({"name": name, "joints": n[name], "di": float(kf[di]), "plan": tgt[di],
+                     "crew": f"{now} {who.lower()}{'' if now == 1 else 's'}" if team else None,
+                     "per": float(kf[di]) / now if now else None})
+    if working and not any(tgt.values()):
+        st.caption("No plan covers this day. Set one on **Targets & plan** to see it here.")
+    other = _report_other(kf, pf, prev_lbl)
+    concerns = _report_concerns(s, s, "this day", team)
 
-    # ---- the rest of the day's output, in one row
-    other = [("Spools completed", kf["spools_done"], pf["spools_done"], "#,##0", "weld"),
-             ("IRN (joints)", kf["irn_joints"], pf["irn_joints"], "#,##0", "irn"),
-             ("To painting (dia-inch)", kf["paint_di"], pf["paint_di"], "#,##0.00", "paint"),
-             ("To site (dia-inch)", kf["site_di"], pf["site_di"], "#,##0.00", "done")]
-    num = lambda v, f: f"{v:,.2f}" if f.endswith(".00") else f"{v:,.0f}"
-    st.markdown('<div class="tp-flow">' + "".join(
-        f'<div style="background:var(--panel);border:1px solid var(--line);'
-        f'border-left:4px solid var(--st_{st_});border-radius:10px;padding:.6rem .9rem">'
-        f'<div style="font-size:.88rem;color:var(--muted)">{a}</div>'
-        f'<div style="font-size:1.4rem;font-weight:600;color:var(--ink)">{num(v, f)}</div>'
-        f'<div style="font-size:.8rem;color:var(--muted)">{num(w, f)} on {prev:%a %d %b}</div></div>'
-        for a, v, w, f, st_ in other) + "</div>", unsafe_allow_html=True)
+    # ---- the last seven working days; a rest day shows only if there was work on it
+    d = _daily_di((day - timedelta(days=20)).isoformat(), s)
+    on = d["day"].map(lambda x: _is_working(x.date(), plan["rest"], plan["holidays"]))
+    st.subheader("Last 7 working days")
+    _report_bars(d[on | (d["fitup_di"] + d["welding_di"] > 0) | (d["day"].dt.date == day)].tail(7), plan)
 
-    # ---- areas of concern
-    st.subheader("Areas of concern")
-    concern_df = db.query(
-        """SELECT date AS "Date", category AS "Category", note AS "Concern",
-                  coalesce(raised_by,'') AS "Raised by"
-             FROM daily_concerns WHERE date = :d ORDER BY category""",
-        {"d": s}, ttl=30)
-    if concern_df.empty:
-        st.caption("No concerns logged for this day. They're logged on **Daily concerns**.")
-    else:
-        st.dataframe(concern_df.drop(columns=["Date"]), use_container_width=True, hide_index=True)
-
-    _daily_trend(day, plan)
-
-    # ---- project to date at the end of the day
-    ptd = _project_to_date(s)
-    tot = float(ptd["total_di"])
-    todate = [("Fit-up", "fitup", float(ptd["fitup_di"])), ("Welding", "weld", float(ptd["welding_di"]))]
-    st.subheader("Project to date")
-    body = "".join(
-        f'<div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;'
-        f'margin-top:.6rem;color:var(--ink)"><b>{a} {_pct(v, tot):.1f}%</b>'
-        f'<span style="color:var(--muted)">{v:,.2f} of {tot:,.2f} dia-inch</span></div>'
-        f'<div style="height:10px;background:var(--line);border-radius:6px;margin:.25rem 0">'
-        f'<div style="width:{_pct(v, tot):.1f}%;height:10px;border-radius:6px;'
-        f'background:var(--st_{k})"></div></div>' for a, k, v in todate)
-    cells = "".join(_ov_cell(f"Balance {a.lower()}", f"{tot - v:,.2f}", "dia-inch") for a, _, v in todate)
-    sched = _overview_schedule(day)
-    if sched:
-        cells += _ov_cell("Target date", f"{sched['target']:%d %b %Y}",
-                          f"{sched['remain_wd']} working days left")
-        if admin:                            # a projection is for admins only, as on Overview
-            w = sched["welding"]["proj"]
-            cells += _ov_cell("Projected welding finish", "Done" if w == "done" else
-                              f"{w:%d %b %Y}" if w else "—", "at the average so far")
-    st.markdown(_ov_card("scope", "Shop dia-inch", "", "scope", body, cells), unsafe_allow_html=True)
+    todate = _report_todate(day, perm == "all")
 
     # ---- the details: joints, then the same work by group
-    groups = {"By work order": _period_group(s, s, "wo_no", "WO no"),
-              "By batch": _period_group(s, s, "batch_no", "Batch no"),
-              "By area": _period_group(s, s, "area", "Area"),
-              "By line no": _period_group(s, s, "line_no", "Line no")}
-    if not groups["By work order"].empty:
-        groups["By work order"] = groups["By work order"].assign(
-            **{"WO no": lambda x: x["WO no"].astype(str).str.removesuffix(".0")})
+    groups = _report_groups(s, s)
     st.subheader("Details")
-    tabs = st.tabs([f"Fit-up joints ({n_fu})", f"Welding joints ({n_wd})", *groups])
-    for tab, act in zip(tabs, ("Fit-up", "Welding")):
+    tabs = st.tabs([f"{a} joints ({k})" for a, k in n.items()] + list(groups))
+    for tab, act in zip(tabs, n):
         with tab:
             part = worked[worked["Activity"] == act].drop(columns=["Activity"])
             if act == "Fit-up":
@@ -2894,494 +2934,125 @@ def page_daily() -> None:
                 st.caption(f"No {act.lower()} recorded on this day.")
             else:
                 show_table(part, f"daily_{act.lower()}", money=("Size (dia-inch)",))
-    for tab, df_g in zip(tabs[2:], groups.values()):
-        with tab:
-            if df_g.empty:
-                st.caption("No activity on this day.")
-            else:
-                st.dataframe(df_g, use_container_width=True, hide_index=True,
-                             column_config=num2_cfg(df_g))
+    _report_group_tabs(tabs[2:], groups, "on this day")
 
-    name_ = next((p["name"] for p in _fab_load(db.get_settings()) if p["source"] == "tracking"), "")
-    c[3].download_button(
-        "⬇ Excel (A4)",
-        data=daily_report.build(
-            label, name_, note, f"{day:%a %d %b}", f"{prev:%a %d %b}",
-            [{"name": name, "di": float(kf[di]), "joints": n, "target": round(tgt, 2) if tgt else None,
-              "crew": int(kf[crew]), "who": who.lower()} for name, _, di, n, who, crew in acts],
-            [(a, v, w, f) for a, v, w, f, _ in other], [(a, v, tot) for a, _, v in todate],
-            groups, worked, concern_df),
-        file_name=f"daily_report_{s}_{reports.stamp()}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary", use_container_width=True,
-        help="First sheet prints on one A4 page. The joints are on the sheets after it.",
-    )
+    _report_download(c[3], "DAILY REPORT", label, f"daily_report_{s}", note=note,
+                     heads=(f"{day:%a %d %b}", prev_lbl), acts=acts, other=other, todate=todate,
+                     concerns=concerns, sheets={"Joints worked": worked, **groups})
+
+
+def _page_period(kind: str) -> None:
+    """The Weekly and the Monthly report: the same page over a different span."""
+    week = kind == "week"
+    title = "Weekly report" if week else "Monthly report"
+    st.header(title)
+    _ensure_daily_concerns(db._conn_name())
+    today = _today()
+    plan = _plan_cfg()
+    perm = st.session_state.get("permission", "")
+    team = not _view_only(perm)
+    first = lambda d: d - timedelta(days=d.weekday()) if week else d.replace(day=1)
+    last = lambda d: d + timedelta(days=6) if week else (d + timedelta(days=31)).replace(day=1) - timedelta(days=1)
+
+    c = st.columns([1, 1.2, 1.8, 1.2], vertical_alignment="center")
+    quick = c[0].selectbox(kind.capitalize(), [f"This {kind}", f"Last {kind}", "Custom"],
+                           label_visibility="collapsed")
+    start = first(today)
+    if quick.startswith("Last"):
+        start = first(start - timedelta(days=1))
+    elif quick == "Custom":
+        start = first(c[1].date_input(f"Any day in the {kind}", value=start,
+                                      format="DD/MM/YYYY", label_visibility="collapsed"))
+    end = last(start)
+    label = f"{start:%d %b} – {end:%d %b %Y}" if week else f"{start:%B %Y}"
+    c[2].markdown(f"### {label}")
+
+    # While it is still running, everything is measured up to today: the plan, and
+    # the same days of the period before. A full week's plan on a Monday says nothing.
+    running = start <= today < end
+    upto = today if running else end
+    p_start = first(start - timedelta(days=1))
+    p_end = min(p_start + (upto - start), last(p_start)) if running else last(p_start)
+    span = lambda a, b: f"{a:%d %b}" if a == b else f"{a:%d %b} to {b:%d %b}"
+    prev_lbl = span(p_start, p_end)
+    note = ""
+    if running:
+        note = (f"This {kind} isn't over yet: output, plan and comparison are for "
+                f"{span(start, upto)} only.")
+        st.caption(note)
+    s, e = start.isoformat(), upto.isoformat()
+    kf = _period_figures(s, e)
+    pf = _period_figures(p_start.isoformat(), p_end.isoformat())
+    nj = _q(f"""SELECT count(*) FILTER (WHERE fitup_date ~ '{_ISO}'
+                         AND substr(fitup_date,1,10) BETWEEN :s AND :e)   AS "Fit-up",
+                       count(*) FILTER (WHERE welding_date ~ '{_ISO}'
+                         AND substr(welding_date,1,10) BETWEEN :s AND :e) AS "Welding"
+                  FROM spools WHERE shop_field='S'""", {"s": s, "e": e}, ttl=30).iloc[0]
+
+    # ---- fit-up and welding, against the plan
+    tgt, whole = _plan_between(plan, start, upto), _plan_between(plan, start, end)
+    acts = []
+    for c_, (name, stage, di, who, crew) in zip(st.columns(2), _REPORT_ACTS):
+        now, was = int(kf[crew]), int(pf[crew])
+        cells = _ov_cell(f"Previous {kind}", f"{pf[di]:,.2f}", prev_lbl)
+        if running and whole[di] > 0.005:
+            cells += _ov_cell(f"Plan, full {kind}", f"{whole[di]:,.2f}", "dia-inch")
+        if team:
+            cells += (_ov_cell(f"{who} man-days", f"{now:,}" if now else "—",
+                               "" if now else "none in Manpower")
+                      + _ov_cell(f"Per {who.lower()} a day", f"{kf[di] / now:,.2f}" if now else "—",
+                                 f"{pf[di] / was:,.2f} the {kind} before" if was else "dia-inch"))
+        c_.markdown(_report_panel(name, stage, kf[di], int(nj[name]), tgt[di],
+                                  span(start, upto) if running else f"the {kind}",
+                                  running and start == today, cells),
+                    unsafe_allow_html=True)
+        acts.append({"name": name, "joints": int(nj[name]), "di": float(kf[di]), "plan": tgt[di],
+                     "crew": f"{now} man-day{'' if now == 1 else 's'}" if team else None,
+                     "per": float(kf[di]) / now if now else None})
+    if not any(whole.values()):
+        st.caption(f"No plan covers this {kind}. Set one on **Targets & plan** to see it here.")
+    other = _report_other(kf, pf, prev_lbl)
+    concerns = _report_concerns(s, end.isoformat(), f"this {kind}", team)
+
+    st.subheader("Day by day")
+    daily = _daily_di(s, end.isoformat())
+    _report_bars(daily, plan)
+
+    # The pace comes from a whole period: the one shown, or the one before it
+    # while this one is still running.
+    extra = ""
+    if team and start <= today:
+        full = _period_figures(p_start.isoformat(), last(p_start).isoformat()) if running else kf
+        left = _project_to_date(e)
+        rate, bal = float(full["welding_di"]), float(left["total_di"]) - float(left["welding_di"])
+        extra = _ov_cell(f"{kind.capitalize()}s left for welding", f"{bal / rate:,.1f}" if rate else "—",
+                         f"at last {kind}'s rate" if running else f"at this {kind}'s rate")
+    todate = _report_todate(upto, perm == "all", extra)
+
+    # ---- the details: day by day, then by group
+    cols = {"fitup_di": "Fit-up (dia-inch)", "welding_di": "Welding (dia-inch)",
+            **({"fitters": "Fitters", "welders": "Welders"} if team else {})}
+    dv = daily.assign(Day=daily["day"].dt.strftime("%a %d %b"))[["Day", *cols]].rename(columns=cols)
+    groups = _report_groups(s, end.isoformat())
+    st.subheader("Details")
+    tabs = st.tabs(["By day", *groups])
+    with tabs[0]:
+        show_table(dv, f"{kind}ly_daily")
+    _report_group_tabs(tabs[1:], groups, f"this {kind}")
+
+    _report_download(c[3], title.upper(), label, f"{kind}ly_report_{s}", note=note,
+                     heads=(span(start, upto) if running or week else f"{start:%b %Y}",
+                            prev_lbl if running or week else f"{p_start:%b %Y}"),
+                     acts=acts, other=other, todate=todate, concerns=concerns,
+                     sheets={"By day": dv, **groups})
 
 
 def page_weekly() -> None:
-    st.header("🗓️ Weekly report")
-    _ensure_daily_concerns(db._conn_name())
-
-    cfg = db.get_settings()
-    today = _today()
-    this_mon = today - timedelta(days=today.weekday())
-
-    c = st.columns([1, 1.4, 2])
-    quick = c[0].selectbox("Week", ["This week", "Last week", "Custom"],
-                           label_visibility="collapsed")
-    if quick == "This week":
-        wk_start = this_mon
-    elif quick == "Last week":
-        wk_start = this_mon - timedelta(days=7)
-    else:
-        wk_start = c[1].date_input("Any day in the week", value=this_mon,
-                                   format="DD/MM/YYYY", label_visibility="collapsed")
-    wk_start = wk_start - timedelta(days=wk_start.weekday())      # snap to Monday
-    wk_end = wk_start + timedelta(days=6)
-    s, e = wk_start.isoformat(), wk_end.isoformat()
-    label = f"{wk_start:%d %b} – {wk_end:%d %b %Y}"
-    c[2].markdown(f"### {label}")
-    if wk_end > today:
-        st.caption("This week isn't finished yet — figures are partial, as of today.")
-
-    kf = _period_figures(s, e)
-    prev_start = wk_start - timedelta(days=7)
-    pf = _period_figures(prev_start.isoformat(), (prev_start + timedelta(days=6)).isoformat())
-    partial = wk_end > today
-    _d = lambda now, before, dp=2: _period_delta(now, before, dp, vs="last week")
-
-    st.subheader("Key figures")
-    st.caption(f"Arrows compare with the previous week "
-               f"({prev_start:%d %b} – {prev_start + timedelta(days=6):%d %b})."
-               + ("  This week is still running, so it's being compared against a "
-                  "full week." if partial else ""))
-    a = st.columns(4)
-    a[0].metric("Fit-up (dia-inch)", f"{kf['fitup_di']:,.2f}",
-                _d(kf["fitup_di"], pf["fitup_di"]), border=True)
-    a[1].metric("Welding (dia-inch)", f"{kf['welding_di']:,.2f}",
-                _d(kf["welding_di"], pf["welding_di"]), border=True)
-    a[2].metric("Spools completed", f"{int(kf['spools_done']):,}",
-                _d(kf["spools_done"], pf["spools_done"], 0), border=True)
-    a[3].metric("IRN'd (joints)", f"{int(kf['irn_joints']):,}",
-                _d(kf["irn_joints"], pf["irn_joints"], 0), border=True)
-    b = st.columns(4)
-    b[0].metric("Delivered to painting (dia-inch)", f"{kf['paint_di']:,.2f}",
-                _d(kf["paint_di"], pf["paint_di"]), border=True)
-    b[1].metric("Delivered to site (dia-inch)", f"{kf['site_di']:,.2f}",
-                _d(kf["site_di"], pf["site_di"]), border=True)
-    b[2].metric("Fitter man-days", f"{int(kf['fitter_days']):,}",
-                _d(kf["fitter_days"], pf["fitter_days"], 0), border=True)
-    b[3].metric("Welder man-days", f"{int(kf['welder_days']):,}",
-                _d(kf["welder_days"], pf["welder_days"], 0), border=True)
-
-    st.subheader("Productivity")
-    _rate = lambda di, days: (di / days) if days else None
-    f_now, f_prev = _rate(kf["fitup_di"], kf["fitter_days"]), _rate(pf["fitup_di"], pf["fitter_days"])
-    w_now, w_prev = _rate(kf["welding_di"], kf["welder_days"]), _rate(pf["welding_di"], pf["welder_days"])
-    p = st.columns(2)
-    p[0].metric("Dia-inch / fitter / day", f"{f_now:.2f}" if f_now is not None else "—",
-                _d(f_now, f_prev) if (f_now is not None and f_prev is not None) else None,
-                border=True)
-    p[1].metric("Dia-inch / welder / day", f"{w_now:.2f}" if w_now is not None else "—",
-                _d(w_now, w_prev) if (w_now is not None and w_prev is not None) else None,
-                border=True)
-
-    # ---- project to date, as at the end of this week ----------------------
-    ptd = _project_to_date(e)
-    tot_di = float(ptd["total_di"])
-    st.subheader("Project to date")
-    st.caption(f"Cumulative as at {wk_end:%d %b %Y} — the week above in context of "
-               "the whole job (shop dia-inch).")
-    q_ = st.columns(4)
-    q_[0].metric("Cumulative fit-up", f"{ptd['fitup_di']:,.2f}",
-                 f"{ptd['fitup_di'] / tot_di * 100:.1f}% of project" if tot_di else None,
-                 delta_color="off", border=True)
-    q_[1].metric("Cumulative welding", f"{ptd['welding_di']:,.2f}",
-                 f"{ptd['welding_di'] / tot_di * 100:.1f}% of project" if tot_di else None,
-                 delta_color="off", border=True)
-    q_[2].metric("Balance welding", f"{tot_di - ptd['welding_di']:,.2f}",
-                 delta_color="off", border=True,
-                 help="Total shop dia-inch still to weld at the end of this week.")
-    # A part-finished week makes a nonsense of this - mid-week it reads far too
-    # pessimistic, and "This week" is the default view - so while the week is
-    # still running the pace comes from the last full week instead.
-    rate_di = pf["welding_di"] if partial else kf["welding_di"]
-    rate_src = "last full week" if partial else "this week"
-    q_[3].metric(f"Weeks left at {rate_src}'s rate",
-                 f"{(tot_di - ptd['welding_di']) / rate_di:,.1f}" if rate_di else "—",
-                 delta_color="off", border=True,
-                 help=f"Balance welding divided by {rate_src}'s welding — how many more "
-                      "weeks the remaining work would take at that pace.")
-
-    # ---- plan vs actual for the week, using the Targets & plan settings ----
-    plan_row = None
-    if cfg.get("plan_start") and cfg.get("target_date"):
-        plan_start = pd.to_datetime(cfg["plan_start"]).date()
-        target_date = pd.to_datetime(cfg["target_date"]).date()
-        scope = cfg.get("scope", "issued")
-        _rr = cfg.get("rest")
-        rest_s = set(int(x) for x in _rr.split(",") if x) if _rr is not None else {6}
-        hol_s, _ = _parse_dates(cfg.get("holidays") or "")
-        scope_where = ("AND lower(coalesce(status,''))='issued' "
-                       "AND upper(trim(coalesce(workable,'')))='Y'") if scope == "issued" else ""
-        scope_di = float(_q(
-            f"SELECT coalesce(sum(joint_size),0) v FROM spools WHERE shop_field='S' {scope_where}",
-            ttl=60,
-        ).iloc[0]["v"])
-        total_wd = _wdays(plan_start, target_date, rest_s, hol_s)
-        if total_wd > 0 and wk_start <= target_date and wk_end >= plan_start:
-            planned_per_day = scope_di / total_wd
-            week_wd = _wdays(max(wk_start, plan_start), min(wk_end, target_date), rest_s, hol_s)
-            planned_week_di = planned_per_day * week_wd
-            # one plan curve, but both trades are measured against it - fit-up
-            # has to keep pace too, and reporting only welding hid a fit-up
-            # shortfall until it showed up as a welding one a week later.
-            plan_row = pd.DataFrame([
-                {"Metric": m,
-                 "Working days this week": week_wd,
-                 "Planned (dia-inch)": round(planned_week_di, 2),
-                 "Actual (dia-inch)": round(actual, 2),
-                 "Delta": round(actual - planned_week_di, 2),
-                 "Status": ("BEHIND" if actual - planned_week_di < -0.01
-                            else "on / ahead of plan")}
-                for m, actual in (("Fit-up", kf["fitup_di"]),
-                                  ("Welding", kf["welding_di"]))
-            ])
-    st.subheader("Plan vs actual")
-    if plan_row is not None:
-        st.dataframe(
-            plan_row.style.map(
-                lambda v: "color:#f87171;font-weight:bold" if v == "BEHIND" else "color:#34d399",
-                subset=["Status"],
-            ),
-            use_container_width=True, hide_index=True,
-            column_config=num2_cfg(plan_row),   # else the dia-inch read 2846.670000
-        )
-    else:
-        st.info("No plan covers this week — set one on **Targets & plan**.")
-
-    # ---- daily breakdown --------------------------------------------------
-    st.subheader("Daily breakdown")
-    daily = _daily_breakdown_chart(s, e)
-
-    dv = daily.copy()
-    dv["Day"] = dv["day"].dt.strftime("%a %d %b")
-    dv = dv[["Day", "fitup_di", "welding_di", "fitters", "welders"]].rename(columns={
-        "fitup_di": "Fit-up (dia-inch)", "welding_di": "Welding (dia-inch)",
-        "fitters": "Fitters", "welders": "Welders",
-    })
-    show_table(dv, "weekly_daily")
-
-    # ---- by work order / batch / area -------------------------------------
-    st.subheader("Activity this week — by group")
-    wo_df = _period_group(s, e, "wo_no", "WO no")
-    batch_df = _period_group(s, e, "batch_no", "Batch no")
-    area_df = _period_group(s, e, "area", "Area")
-    line_df = _period_group(s, e, "line_no", "Line no")
-    t1, t2, t3, t4 = st.tabs(["By work order", "By batch", "By area", "By line no"])
-    for tab, df_g in ((t1, wo_df), (t2, batch_df), (t3, area_df), (t4, line_df)):
-        with tab:
-            if df_g.empty:
-                st.caption("No activity this week.")
-            else:
-                st.dataframe(df_g, use_container_width=True, hide_index=True,
-                            column_config=num2_cfg(df_g))
-
-    # ---- areas of concern this week ---------------------------------------
-    st.subheader("Areas of concern this week")
-    concern_df = db.query(
-        """SELECT date AS "Date", category AS "Category", note AS "Concern",
-                  coalesce(raised_by,'') AS "Raised by"
-             FROM daily_concerns WHERE date BETWEEN :s AND :e
-            ORDER BY date, category""",
-        {"s": s, "e": e}, ttl=30,
-    )
-    if concern_df.empty:
-        st.caption("No concerns logged this week.")
-    else:
-        st.dataframe(concern_df, use_container_width=True, hide_index=True)
-        by_cat = (concern_df["Category"].value_counts()
-                  .rename_axis("Category").reset_index(name="Count"))
-        st.caption("By category: " + ", ".join(
-            f"{r['Category']} ({r['Count']})" for _, r in by_cat.iterrows()))
-
-    st.divider()
-    _vs = lambda now, before, dp=2: f"{now - before:+,.{dp}f}"
-    key_rows = [
-        ("Week", label),
-        ("Compared with", f"{prev_start:%d %b} – {prev_start + timedelta(days=6):%d %b %Y}"),
-        ("Fit-up (dia-inch)", f"{kf['fitup_di']:,.2f}"),
-        ("  vs last week", _vs(kf["fitup_di"], pf["fitup_di"])),
-        ("Welding (dia-inch)", f"{kf['welding_di']:,.2f}"),
-        ("  vs last week", _vs(kf["welding_di"], pf["welding_di"])),
-        ("Spools completed", f"{int(kf['spools_done']):,}"),
-        ("  vs last week", _vs(kf["spools_done"], pf["spools_done"], 0)),
-        ("IRN'd (joints)", f"{int(kf['irn_joints']):,}"),
-        ("Delivered to painting (dia-inch)", f"{kf['paint_di']:,.2f}"),
-        ("Delivered to site (dia-inch)", f"{kf['site_di']:,.2f}"),
-        ("Fitter man-days", f"{int(kf['fitter_days']):,}"),
-        ("Welder man-days", f"{int(kf['welder_days']):,}"),
-        ("Concerns logged", f"{len(concern_df):,}"),
-        ("Cumulative fit-up (dia-inch)", f"{ptd['fitup_di']:,.2f}"),
-        ("Cumulative welding (dia-inch)", f"{ptd['welding_di']:,.2f}"),
-        ("Project complete (welding)",
-         f"{ptd['welding_di'] / tot_di * 100:.1f}%" if tot_di else "—"),
-        ("Balance welding (dia-inch)", f"{tot_di - ptd['welding_di']:,.2f}"),
-    ]
-    if plan_row is not None:
-        for _, r0 in plan_row.iterrows():
-            key_rows += [
-                (f"{r0['Metric']} planned this week (dia-inch)",
-                 f"{r0['Planned (dia-inch)']:,.2f}"),
-                (f"{r0['Metric']} vs plan (delta)", f"{r0['Delta']:,.2f}"),
-                (f"{r0['Metric']} status", str(r0["Status"])),
-            ]
-    st.download_button(
-        "⬇ Weekly report (.xlsx)",
-        data=reports.build_weekly_report_xlsx(label, key_rows, dv, wo_df, batch_df, area_df,
-                                              concern_df, line=line_df),
-        file_name=f"weekly_report_{wk_start.isoformat()}_{reports.stamp()}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
-    )
+    _page_period("week")
 
 
 def page_monthly() -> None:
-    st.header("📅 Monthly report")
-    _ensure_daily_concerns(db._conn_name())
-
-    cfg = db.get_settings()
-    today = _today()
-    this_mo = today.replace(day=1)
-
-    def _month_end(mo_start: date) -> date:
-        nxt = (date(mo_start.year + 1, 1, 1) if mo_start.month == 12
-               else date(mo_start.year, mo_start.month + 1, 1))
-        return nxt - timedelta(days=1)
-
-    c = st.columns([1, 1.4, 2])
-    quick = c[0].selectbox("Month", ["This month", "Last month", "Custom"],
-                           label_visibility="collapsed")
-    if quick == "This month":
-        mo_start = this_mo
-    elif quick == "Last month":
-        mo_start = (this_mo - timedelta(days=1)).replace(day=1)
-    else:
-        picked = c[1].date_input("Any day in the month", value=this_mo,
-                                 format="DD/MM/YYYY", label_visibility="collapsed")
-        mo_start = picked.replace(day=1)
-    mo_end = _month_end(mo_start)
-    s, e = mo_start.isoformat(), mo_end.isoformat()
-    label = f"{mo_start:%B %Y}"
-    c[2].markdown(f"### {label}")
-    if mo_end > today:
-        st.caption("This month isn't finished yet — figures are partial, as of today.")
-
-    kf = _period_figures(s, e)
-    prev_start = (mo_start - timedelta(days=1)).replace(day=1)
-    prev_end = _month_end(prev_start)
-    pf = _period_figures(prev_start.isoformat(), prev_end.isoformat())
-    partial = mo_end > today
-    _d = lambda now, before, dp=2: _period_delta(now, before, dp, vs="last month")
-
-    st.subheader("Key figures")
-    st.caption(f"Arrows compare with the previous month "
-               f"({prev_start:%B %Y})."
-               + ("  This month is still running, so it's being compared against a "
-                  "full month." if partial else ""))
-    a = st.columns(4)
-    a[0].metric("Fit-up (dia-inch)", f"{kf['fitup_di']:,.2f}",
-                _d(kf["fitup_di"], pf["fitup_di"]), border=True)
-    a[1].metric("Welding (dia-inch)", f"{kf['welding_di']:,.2f}",
-                _d(kf["welding_di"], pf["welding_di"]), border=True)
-    a[2].metric("Spools completed", f"{int(kf['spools_done']):,}",
-                _d(kf["spools_done"], pf["spools_done"], 0), border=True)
-    a[3].metric("IRN'd (joints)", f"{int(kf['irn_joints']):,}",
-                _d(kf["irn_joints"], pf["irn_joints"], 0), border=True)
-    b = st.columns(4)
-    b[0].metric("Delivered to painting (dia-inch)", f"{kf['paint_di']:,.2f}",
-                _d(kf["paint_di"], pf["paint_di"]), border=True)
-    b[1].metric("Delivered to site (dia-inch)", f"{kf['site_di']:,.2f}",
-                _d(kf["site_di"], pf["site_di"]), border=True)
-    b[2].metric("Fitter man-days", f"{int(kf['fitter_days']):,}",
-                _d(kf["fitter_days"], pf["fitter_days"], 0), border=True)
-    b[3].metric("Welder man-days", f"{int(kf['welder_days']):,}",
-                _d(kf["welder_days"], pf["welder_days"], 0), border=True)
-
-    st.subheader("Productivity")
-    _rate = lambda di, days: (di / days) if days else None
-    f_now, f_prev = _rate(kf["fitup_di"], kf["fitter_days"]), _rate(pf["fitup_di"], pf["fitter_days"])
-    w_now, w_prev = _rate(kf["welding_di"], kf["welder_days"]), _rate(pf["welding_di"], pf["welder_days"])
-    p = st.columns(2)
-    p[0].metric("Dia-inch / fitter / day", f"{f_now:.2f}" if f_now is not None else "—",
-                _d(f_now, f_prev) if (f_now is not None and f_prev is not None) else None,
-                border=True)
-    p[1].metric("Dia-inch / welder / day", f"{w_now:.2f}" if w_now is not None else "—",
-                _d(w_now, w_prev) if (w_now is not None and w_prev is not None) else None,
-                border=True)
-
-    # ---- project to date, as at the end of this month ---------------------
-    ptd = _project_to_date(e)
-    tot_di = float(ptd["total_di"])
-    st.subheader("Project to date")
-    st.caption(f"Cumulative as at {mo_end:%d %b %Y} — the month above in context of "
-               "the whole job (shop dia-inch).")
-    q_ = st.columns(4)
-    q_[0].metric("Cumulative fit-up", f"{ptd['fitup_di']:,.2f}",
-                 f"{ptd['fitup_di'] / tot_di * 100:.1f}% of project" if tot_di else None,
-                 delta_color="off", border=True)
-    q_[1].metric("Cumulative welding", f"{ptd['welding_di']:,.2f}",
-                 f"{ptd['welding_di'] / tot_di * 100:.1f}% of project" if tot_di else None,
-                 delta_color="off", border=True)
-    q_[2].metric("Balance welding", f"{tot_di - ptd['welding_di']:,.2f}",
-                 delta_color="off", border=True,
-                 help="Total shop dia-inch still to weld at the end of this month.")
-    # A part-finished month makes a nonsense of this - mid-month it otherwise
-    # reads far too pessimistic, and "This month" is the default view - so
-    # while the month is still running the pace comes from the last full
-    # month instead.
-    rate_di = pf["welding_di"] if partial else kf["welding_di"]
-    rate_src = "last full month" if partial else "this month"
-    q_[3].metric(f"Months left at {rate_src}'s rate",
-                 f"{(tot_di - ptd['welding_di']) / rate_di:,.1f}" if rate_di else "—",
-                 delta_color="off", border=True,
-                 help=f"Balance welding divided by {rate_src}'s welding — how many more "
-                      "months the remaining work would take at that pace.")
-
-    # ---- plan vs actual for the month, using the Targets & plan settings --
-    plan_row = None
-    if cfg.get("plan_start") and cfg.get("target_date"):
-        plan_start = pd.to_datetime(cfg["plan_start"]).date()
-        target_date = pd.to_datetime(cfg["target_date"]).date()
-        scope = cfg.get("scope", "issued")
-        _rr = cfg.get("rest")
-        rest_s = set(int(x) for x in _rr.split(",") if x) if _rr is not None else {6}
-        hol_s, _ = _parse_dates(cfg.get("holidays") or "")
-        scope_where = ("AND lower(coalesce(status,''))='issued' "
-                       "AND upper(trim(coalesce(workable,'')))='Y'") if scope == "issued" else ""
-        scope_di = float(_q(
-            f"SELECT coalesce(sum(joint_size),0) v FROM spools WHERE shop_field='S' {scope_where}",
-            ttl=60,
-        ).iloc[0]["v"])
-        total_wd = _wdays(plan_start, target_date, rest_s, hol_s)
-        if total_wd > 0 and mo_start <= target_date and mo_end >= plan_start:
-            planned_per_day = scope_di / total_wd
-            month_wd = _wdays(max(mo_start, plan_start), min(mo_end, target_date), rest_s, hol_s)
-            planned_month_di = planned_per_day * month_wd
-            # one plan curve, but both trades are measured against it - fit-up
-            # has to keep pace too, and reporting only welding hid a fit-up
-            # shortfall until it showed up as a welding one later.
-            plan_row = pd.DataFrame([
-                {"Metric": m,
-                 "Working days this month": month_wd,
-                 "Planned (dia-inch)": round(planned_month_di, 2),
-                 "Actual (dia-inch)": round(actual, 2),
-                 "Delta": round(actual - planned_month_di, 2),
-                 "Status": ("BEHIND" if actual - planned_month_di < -0.01
-                            else "on / ahead of plan")}
-                for m, actual in (("Fit-up", kf["fitup_di"]),
-                                  ("Welding", kf["welding_di"]))
-            ])
-    st.subheader("Plan vs actual")
-    if plan_row is not None:
-        st.dataframe(
-            plan_row.style.map(
-                lambda v: "color:#f87171;font-weight:bold" if v == "BEHIND" else "color:#34d399",
-                subset=["Status"],
-            ),
-            use_container_width=True, hide_index=True,
-            column_config=num2_cfg(plan_row),
-        )
-    else:
-        st.info("No plan covers this month — set one on **Targets & plan**.")
-
-    # ---- daily breakdown ---------------------------------------------------
-    st.subheader("Daily breakdown")
-    # up to 31 bars, so the day labels are rotated to stay legible - the
-    # 7-bar weekly chart doesn't need that.
-    daily = _daily_breakdown_chart(s, e, rotate=True)
-
-    dv = daily.copy()
-    dv["Day"] = dv["day"].dt.strftime("%a %d %b")
-    dv = dv[["Day", "fitup_di", "welding_di", "fitters", "welders"]].rename(columns={
-        "fitup_di": "Fit-up (dia-inch)", "welding_di": "Welding (dia-inch)",
-        "fitters": "Fitters", "welders": "Welders",
-    })
-    show_table(dv, "monthly_daily")
-
-    # ---- by work order / batch / area --------------------------------------
-    st.subheader("Activity this month — by group")
-    wo_df = _period_group(s, e, "wo_no", "WO no")
-    batch_df = _period_group(s, e, "batch_no", "Batch no")
-    area_df = _period_group(s, e, "area", "Area")
-    line_df = _period_group(s, e, "line_no", "Line no")
-    t1, t2, t3, t4 = st.tabs(["By work order", "By batch", "By area", "By line no"])
-    for tab, df_g in ((t1, wo_df), (t2, batch_df), (t3, area_df), (t4, line_df)):
-        with tab:
-            if df_g.empty:
-                st.caption("No activity this month.")
-            else:
-                st.dataframe(df_g, use_container_width=True, hide_index=True,
-                            column_config=num2_cfg(df_g))
-
-    # ---- areas of concern this month ---------------------------------------
-    st.subheader("Areas of concern this month")
-    concern_df = db.query(
-        """SELECT date AS "Date", category AS "Category", note AS "Concern",
-                  coalesce(raised_by,'') AS "Raised by"
-             FROM daily_concerns WHERE date BETWEEN :s AND :e
-            ORDER BY date, category""",
-        {"s": s, "e": e}, ttl=30,
-    )
-    if concern_df.empty:
-        st.caption("No concerns logged this month.")
-    else:
-        st.dataframe(concern_df, use_container_width=True, hide_index=True)
-        by_cat = (concern_df["Category"].value_counts()
-                  .rename_axis("Category").reset_index(name="Count"))
-        st.caption("By category: " + ", ".join(
-            f"{r['Category']} ({r['Count']})" for _, r in by_cat.iterrows()))
-
-    st.divider()
-    _vs = lambda now, before, dp=2: f"{now - before:+,.{dp}f}"
-    key_rows = [
-        ("Month", label),
-        ("Compared with", f"{prev_start:%B %Y}"),
-        ("Fit-up (dia-inch)", f"{kf['fitup_di']:,.2f}"),
-        ("  vs last month", _vs(kf["fitup_di"], pf["fitup_di"])),
-        ("Welding (dia-inch)", f"{kf['welding_di']:,.2f}"),
-        ("  vs last month", _vs(kf["welding_di"], pf["welding_di"])),
-        ("Spools completed", f"{int(kf['spools_done']):,}"),
-        ("  vs last month", _vs(kf["spools_done"], pf["spools_done"], 0)),
-        ("IRN'd (joints)", f"{int(kf['irn_joints']):,}"),
-        ("Delivered to painting (dia-inch)", f"{kf['paint_di']:,.2f}"),
-        ("Delivered to site (dia-inch)", f"{kf['site_di']:,.2f}"),
-        ("Fitter man-days", f"{int(kf['fitter_days']):,}"),
-        ("Welder man-days", f"{int(kf['welder_days']):,}"),
-        ("Concerns logged", f"{len(concern_df):,}"),
-        ("Cumulative fit-up (dia-inch)", f"{ptd['fitup_di']:,.2f}"),
-        ("Cumulative welding (dia-inch)", f"{ptd['welding_di']:,.2f}"),
-        ("Project complete (welding)",
-         f"{ptd['welding_di'] / tot_di * 100:.1f}%" if tot_di else "—"),
-        ("Balance welding (dia-inch)", f"{tot_di - ptd['welding_di']:,.2f}"),
-    ]
-    if plan_row is not None:
-        for _, r0 in plan_row.iterrows():
-            key_rows += [
-                (f"{r0['Metric']} planned this month (dia-inch)",
-                 f"{r0['Planned (dia-inch)']:,.2f}"),
-                (f"{r0['Metric']} vs plan (delta)", f"{r0['Delta']:,.2f}"),
-                (f"{r0['Metric']} status", str(r0["Status"])),
-            ]
-    st.download_button(
-        "⬇ Monthly report (.xlsx)",
-        data=reports.build_weekly_report_xlsx(label, key_rows, dv, wo_df, batch_df, area_df,
-                                              concern_df, title="MONTHLY REPORT",
-                                              line=line_df),
-        file_name=f"monthly_report_{mo_start.isoformat()}_{reports.stamp()}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
-    )
+    _page_period("month")
 
 
 def page_wo_summary() -> None:
@@ -3409,6 +3080,7 @@ def page_wo_summary() -> None:
     wo["Last activity"] = last.dt.strftime("%Y-%m-%d").fillna("")
     stalled = (~closed) & (pd.to_numeric(wo["Days idle"], errors="coerce") >= STALL_DAYS)
     wo.insert(0, "Status", ["✅ closed" if c else "🔧 open" for c in closed])
+    wo["WO No"] = wo["WO No"].map(_wo_txt)
     wo = wo[["Status", "WO No", "Batch", "Area", "Material Group",
              "Spools", "Spools welded", "Delivered to site",
              "Total Dia Inch", "Balance Fit-Up", "Fit-up %",
@@ -3593,7 +3265,7 @@ def _clear_dates_ui(col: str, joints: pd.DataFrame, *, iso: str, line: str,
             n_rows = len(targets)
         _log_edit("Update progress", f"Clear {label}", f"{iso} / line {line} — {detail}", n_rows)
         st.cache_data.clear()
-        st.success(f"Cleared the saved {label}.")
+        _notice(f"Cleared the saved {label}.")
         st.rerun()
 
 
@@ -3706,7 +3378,7 @@ def _spool_picker(key_prefix: str, *, extra_help: str = ""):
 
     _uniq = lambda c: ", ".join(sorted({x for x in joints[c] if x})) or "—"
     st.markdown(
-        f"**WO no:** {_uniq('wo_no')} &nbsp;·&nbsp; "
+        f"**WO no:** {_wo_txt(_uniq('wo_no'))} &nbsp;·&nbsp; "
         f"**Batch:** {_uniq('batch_no')} &nbsp;·&nbsp; "
         f"**Area:** {_uniq('area')} &nbsp;·&nbsp; "
         f"**System:** {_uniq('system_no')} &nbsp;·&nbsp; "
@@ -3843,9 +3515,9 @@ def page_update() -> None:
                       f"irn_report_no → {irn_report.strip()}: "
                       + ", ".join(_ekey(p, s) for p, s in ready), len(ready))
             st.cache_data.clear()
-            st.success(f"Updated IRN date/report no for {len(ready)} spool(s)."
-                       + (f"  {len(blocked)} skipped — not fit-up + welded."
-                          if blocked else ""))
+            _notice(f"Updated IRN date/report no for {len(ready)} spool(s)."
+                    + (f"  {len(blocked)} skipped — not fit-up + welded."
+                       if blocked else ""))
             st.rerun()
         return
 
@@ -3913,8 +3585,8 @@ def page_update() -> None:
                   f"{iso} / line {line} — {col} ∅ → {d.isoformat()}: "
                   + ", ".join(_ekey(p, s, j) for p, s, j in rows), len(rows))
         st.cache_data.clear()
-        st.success(f"Updated {col} for {len(rows)} joint(s) across "
-                   f"{len({(p, s) for p, s, _ in rows})} spool(s).")
+        _notice(f"Updated {col} for {len(rows)} joint(s) across "
+                f"{len({(p, s) for p, s, _ in rows})} spool(s).")
         st.rerun()
 
 
@@ -4034,7 +3706,7 @@ def page_qc_update() -> None:
         st.session_state.pop("qc_fill", None)
         st.session_state.pop("qc_grid", None)
         st.cache_data.clear()
-        st.success(f"Saved {group.lower()} for {len(changed)} joint(s).")
+        _notice(f"Saved {group.lower()} for {len(changed)} joint(s).")
         st.rerun()
 
 
@@ -4442,7 +4114,7 @@ def page_scan() -> None:
         ("PIPE SIZE", _psize),
         ("RUN / ISO NO", uniq("iso_run_no")),
         ("PAINT CODE", uniq("paint_system")),
-        ("WO", uniq("wo_no")),
+        ("WO", _wo_txt(uniq("wo_no"))),
         ("LINE", uniq("line_no")),
         ("BATCH", uniq("batch_no")),
         ("MATERIAL", uniq("material_group")),
@@ -4774,7 +4446,7 @@ def page_qr_labels() -> None:
     if is_admin and base and base != saved_url and st.button("Save app URL"):
         db.set_settings({"app_url": base})
         _log_edit("QR labels", "Save app URL", f"{saved_url or '∅'} → {base}")
-        st.success(f"Saved `{base}`.")
+        _notice(f"Saved `{base}`.")
         st.rerun()
     elif is_admin and saved_url and qr.clean_base(saved_url) != saved_url:
         st.warning(f"The saved URL has extra bits — click **Save app URL** to "
@@ -4806,14 +4478,14 @@ def page_qr_labels() -> None:
                 db.set_settings({"kiosk_token": qr.new_code(16), "kiosk_user": ku})
                 _log_edit("QR labels", "Kiosk enabled / token regenerated", f"sign in as {ku}")
                 st.cache_data.clear()
-                st.success("Kiosk enabled. Re-build and re-print the label sheet.")
+                _notice("Kiosk enabled. Re-build and re-print the label sheet.")
                 st.rerun()
             if settings.get("kiosk_token"):
                 if cc[1].button("Disable kiosk"):
                     db.set_settings({"kiosk_token": "", "kiosk_user": ""})
                     _log_edit("QR labels", "Kiosk disabled")
                     st.cache_data.clear()
-                    st.success("Kiosk disabled. Labels now open the login screen.")
+                    _notice("Kiosk disabled. Labels now open the login screen.")
                     st.rerun()
                 st.info(f"Active — QRs auto-sign-in as **{settings.get('kiosk_user','?')}**.")
 
@@ -4885,8 +4557,8 @@ def page_qr_labels() -> None:
                   f"{len(groups)} new spool code(s), {filled} joint(s) topped up",
                   len(groups) + filled)
         st.cache_data.clear()
-        st.success(f"Coded {len(groups)} new spool(s)"
-                   + (f", topped up {filled} joint(s)." if filled else "."))
+        _notice(f"Coded {len(groups)} new spool(s)"
+                + (f", topped up {filled} joint(s)." if filled else "."))
         st.rerun()
 
     if is_admin:
@@ -4916,7 +4588,7 @@ def page_qr_labels() -> None:
                 _log_edit("QR labels", "Wipe & re-code all spools",
                           f"{len(fresh)} spool(s) given fresh codes", len(fresh))
                 st.cache_data.clear()
-                st.success(f"Re-coded {len(fresh)} spool(s). Rebuild and re-print.")
+                _notice(f"Re-coded {len(fresh)} spool(s). Rebuild and re-print.")
                 st.rerun()
 
     st.divider()
@@ -4932,7 +4604,7 @@ def page_qr_labels() -> None:
         f"SELECT DISTINCT {c} v FROM spools WHERE {_qr_scope()} "
         f"AND coalesce({c},'')<>'' ORDER BY 1", ttl=0)["v"].tolist()
     if scope == "By work order":
-        params = {"v": st.selectbox("WO no", _pick_from("wo_no"))}
+        params = {"v": st.selectbox("WO no", _pick_from("wo_no"), format_func=_wo_txt)}
         filt = "AND wo_no = :v"
     elif scope == "By batch":
         params = {"v": st.selectbox("Batch no", _pick_from("batch_no"))}
@@ -4961,6 +4633,7 @@ def page_qr_labels() -> None:
              ORDER BY 4, 7""",
         params, ttl=0,
     )
+    rows["wo"] = rows["wo"].map(_wo_txt)
     st.write(f"{len(rows)} label(s) ready — PDF is one sticker per page "
              f"({qr.LABEL_W_CM} × {qr.LABEL_H_CM} cm). Print at 100% / actual size.")
 
@@ -5137,7 +4810,7 @@ def _delivery_worklist(kind: str) -> None:
             for _k in (f"{kind}_all", f"{kind}_do", f"{kind}_confirm",
                        f"{kind}_worklist"):
                 st.session_state.pop(_k, None)
-            st.success(f"Recorded {verb} DO {do_no.strip()} for {len(picked)} spool(s).")
+            _notice(f"Recorded {verb} DO {do_no.strip()} for {len(picked)} spool(s).")
             st.rerun()
 
     with st.expander(f"Already sent ({'painting' if painting else 'site'})"):
@@ -5177,6 +4850,7 @@ def _classify_payload(conn_name: str, naec: bool):
     Cleared by st.cache_data.clear() after any spools import/restore."""
     full = db.query("SELECT * FROM spools", ttl=600)
     df = db.query(_scoped("SELECT * FROM spools", True), ttl=600) if naec else full
+    df = df.assign(wo_no=df["wo_no"].map(_wo_txt))    # the master export keeps it as stored
     classified = reports.classify(df)
     preview = classified[[c for c in reports._CLASSIFIED_COLS if c in classified.columns]]
     return (
@@ -5308,8 +4982,8 @@ def page_qc_wcs() -> None:
                     _log_edit("QC WCS", "Upload", f"{ok} file(s)"
                               + (f" · note: {note.strip()}" if note.strip() else ""), ok)
                     st.cache_data.clear()
-                    st.success(f"Uploaded {ok} file(s) — time-stamped "
-                               f"{pd.Timestamp.now(tz='Asia/Kuala_Lumpur'):%Y-%m-%d %H:%M} MYT.")
+                    _notice(f"Uploaded {ok} file(s) — time-stamped "
+                            f"{pd.Timestamp.now(tz='Asia/Kuala_Lumpur'):%Y-%m-%d %H:%M} MYT.")
                     st.rerun()
     else:
         st.caption("Download only — needs the **QC WCS uploads** grant to add documents.")
@@ -5358,7 +5032,7 @@ def page_qc_wcs() -> None:
         db.execute("DELETE FROM qc_wcs_docs WHERE id = :i", {"i": int(sel)})
         _log_edit("QC WCS", "Delete document", str(row["filename"]), 1)
         st.cache_data.clear()
-        st.success(f"Deleted {row['filename']}.")
+        _notice(f"Deleted {row['filename']}.")
         st.rerun()
 
 
@@ -5763,7 +5437,7 @@ def _material_import_ui(*, table: str, template_fn, parse_fn, upsert_fn,
             _log_edit("Inventory", f"Replace {table} from Excel",
                       f"{live_n:,} row(s) → {len(clean):,} row(s)", len(clean))
             st.cache_data.clear()
-            st.success(f"Replaced {table} with {len(clean):,} row(s).")
+            _notice(f"Replaced {table} with {len(clean):,} row(s).")
             st.rerun()
     else:
         if st.button(f"🔀 Merge into {table}", type="primary", disabled=clean.empty,
@@ -5772,7 +5446,7 @@ def _material_import_ui(*, table: str, template_fn, parse_fn, upsert_fn,
             _log_edit("Inventory", f"Merge Excel into {table}",
                       f"{updated} updated, {inserted} added", updated + inserted)
             st.cache_data.clear()
-            st.success(f"Updated {updated:,} item(s), added {inserted:,} new.")
+            _notice(f"Updated {updated:,} item(s), added {inserted:,} new.")
             st.rerun()
 
 
@@ -6006,8 +5680,8 @@ def page_users() -> None:
                       f"{uname_v}: access " + (f"{cur_perm or '∅'} → " if editing else "")
                       + perm + ("; password changed" if editing and pw.strip() else ""), 1)
             st.cache_data.clear()
-            st.success(f"Saved '{uname_v}' — access: {_perm_to_areas(perm)}"
-                       + ("" if pw.strip() or not editing else " (password unchanged)"))
+            _notice(f"Saved '{uname_v}' — access: {_perm_to_areas(perm)}"
+                    + ("" if pw.strip() or not editing else " (password unchanged)"))
             st.rerun()
 
     st.subheader("Delete a user")
@@ -6018,7 +5692,7 @@ def page_users() -> None:
         signin.delete_user(victim)
         _log_edit("Users", "Delete user", victim, 1)
         st.cache_data.clear()
-        st.success(f"Deleted '{victim}'.")
+        _notice(f"Deleted '{victim}'.")
         st.rerun()
 
     st.caption("Passwords can't be shown. If a user forgets theirs, set a new one "
@@ -6161,7 +5835,7 @@ def _signin_log_view() -> None:
                       "everything" if cutoff is None else f"before {cutoff.isoformat()}",
                       n_to_del)
             st.cache_data.clear()
-            st.success(f"Deleted {n_to_del:,} row(s).")
+            _notice(f"Deleted {n_to_del:,} row(s).")
             st.rerun()
 
 
@@ -6312,7 +5986,7 @@ def page_admin() -> None:
             with eng.begin() as cx:
                 cx.execute(_t(f'DROP TABLE public."{pick}"'))
             _log_edit("Data admin", "Drop snapshot", f"{pick} ({int(n):,} rows)")
-            st.success(f"Dropped `{pick}`.")
+            _notice(f"Dropped `{pick}`.")
             st.rerun()
 
     st.info("Supabase also keeps automated daily backups — dashboard → Database → Backups. "
@@ -6364,7 +6038,7 @@ def page_admin() -> None:
                                   f"{sp_iso} / line {sp_line} / {_ekey(sp_page, sp_spool)} → {sp_choice}")
                         st.cache_data.clear()
                         _classify_payload.clear()
-                        st.success(f"Set {sp_spool} to {sp_choice}.")
+                        _notice(f"Set {sp_spool} to {sp_choice}.")
                         st.rerun()
 
     # ---------------- import ----------------
@@ -6485,12 +6159,6 @@ def page_admin() -> None:
 
 def page_manpower() -> None:
     st.header("Manpower reports")
-    # A save reruns the page to refresh the list, which wipes any message put up
-    # before it. So the message waits in the session and is shown here, after.
-    _done = st.session_state.pop("mp_notice", None)
-    if _done:
-        st.success(_done, icon=":material/check_circle:")
-        st.toast(_done, icon=":material/check_circle:")
     perm = st.session_state.get("permission", "")
     can_edit = perm == "all" or "Manpower Report" in perm
 
@@ -6520,7 +6188,7 @@ def page_manpower() -> None:
             )
             st.cache_data.clear()
             _n = lambda k, one: f"{int(k)} {one}{'' if int(k) == 1 else 's'}"
-            st.session_state["mp_notice"] = (
+            _notice(
                 f"Manpower {'saved' if _prev.empty else 'updated'} for {d:%d %b %Y}: "
                 f"{_n(w, 'welder')}, {_n(fi, 'fitter')}"
                 + ("." if _prev.empty else
@@ -6551,7 +6219,7 @@ def page_manpower() -> None:
             db.execute("DELETE FROM manpower_reports WHERE date = :d", {"d": target})
             _log_edit("Manpower", "Delete day", str(target), 1)
             st.cache_data.clear()
-            st.session_state["mp_notice"] = f"Manpower record for {target} deleted."
+            _notice(f"Manpower record for {target} deleted.")
             st.rerun()
 
 
@@ -6583,7 +6251,7 @@ def page_concerns() -> None:
                 )
                 _log_edit("Daily concerns", "Add concern", f"{cdate.isoformat()} · {ccat} · {cnote.strip()}", 1)
                 st.cache_data.clear()
-                st.success(f"Logged a {ccat.lower()} concern for {cdate.isoformat()}.")
+                _notice(f"Logged a {ccat.lower()} concern for {cdate.isoformat()}.")
                 st.rerun()
     else:
         st.caption("View only — needs the 'Manpower Report' permission to edit.")
@@ -6608,7 +6276,7 @@ def page_concerns() -> None:
                 db.execute("DELETE FROM daily_concerns WHERE id = :i", {"i": pick_id})
                 _log_edit("Daily concerns", "Delete concern", label_of.get(pick_id, str(pick_id)), 1)
                 st.cache_data.clear()
-                st.success("Deleted.")
+                _notice("Concern deleted.")
                 st.rerun()
 
 
@@ -6807,5 +6475,9 @@ if pg.title in _SCOPED_PAGES and _naec_only():
             _msg += (f", and {int(_hid['unk_n'])} shop joint(s) with no scope marked "
                      f"({float(_hid['unk']):,.2f})")
     st.caption(_msg)
+
+if _saved := st.session_state.pop("_notice", None):
+    st.success(_saved, icon=":material/check_circle:")
+    st.toast(_saved, icon=":material/check_circle:")
 
 pg.run()
