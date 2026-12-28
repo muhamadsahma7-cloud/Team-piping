@@ -6372,6 +6372,12 @@ def page_admin() -> None:
 
 def page_manpower() -> None:
     st.header("Manpower reports")
+    # A save reruns the page to refresh the list, which wipes any message put up
+    # before it. So the message waits in the session and is shown here, after.
+    _done = st.session_state.pop("mp_notice", None)
+    if _done:
+        st.success(_done, icon=":material/check_circle:")
+        st.toast(_done, icon=":material/check_circle:")
     perm = st.session_state.get("permission", "")
     can_edit = perm == "all" or "Manpower Report" in perm
 
@@ -6400,7 +6406,13 @@ def page_manpower() -> None:
                 {"d": d.isoformat(), "w": int(w), "f": int(fi)},
             )
             st.cache_data.clear()
-            st.success(f"Saved manpower for {d.isoformat()}.")
+            _n = lambda k, one: f"{int(k)} {one}{'' if int(k) == 1 else 's'}"
+            st.session_state["mp_notice"] = (
+                f"Manpower {'saved' if _prev.empty else 'updated'} for {d:%d %b %Y}: "
+                f"{_n(w, 'welder')}, {_n(fi, 'fitter')}"
+                + ("." if _prev.empty else
+                   f" (was {_n(_prev.iloc[0]['total_welders'] or 0, 'welder')}, "
+                   f"{_n(_prev.iloc[0]['total_fitters'] or 0, 'fitter')})."))
             st.rerun()
     else:
         st.caption("View only — needs the 'Manpower Report' permission to edit.")
@@ -6426,7 +6438,7 @@ def page_manpower() -> None:
             db.execute("DELETE FROM manpower_reports WHERE date = :d", {"d": target})
             _log_edit("Manpower", "Delete day", str(target), 1)
             st.cache_data.clear()
-            st.success(f"Deleted {target}.")
+            st.session_state["mp_notice"] = f"Manpower record for {target} deleted."
             st.rerun()
 
 
