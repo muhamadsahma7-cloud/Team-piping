@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Encrypted off-site backup of the app's data (the `public` schema: spools,
-# reports, users, edit log, QC WCS documents, ISO drawings, ...).
+# Encrypted off-site backup of the app's data: the `public` schema (the first
+# project's spools, reports, drawings, ... and everybody's sign-ins) and one
+# `proj_...` schema for each project added in the app (streamlit_app/projects.py).
 # Run nightly by .github/workflows/db-backup.yml; restore steps: supabase/BACKUP.md
 #
 #   DATABASE_URL       Supabase session-pooler URL (the one in the app's Secrets)
@@ -25,7 +26,7 @@ enc="$plain.gpg"
 trap 'rm -f "$plain"' EXIT          # the unencrypted dump never outlives this script
 
 # custom format = compressed, and pg_restore can restore all or single tables
-pg_dump --dbname="$DATABASE_URL" --schema=public --no-owner --no-privileges \
+pg_dump --dbname="$DATABASE_URL" --schema=public --schema='proj_*' --no-owner --no-privileges \
         --format=custom --file="$plain"
 
 printf '%s' "$BACKUP_PASSPHRASE" | gpg --batch --yes --quiet --pinentry-mode loopback \

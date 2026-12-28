@@ -37,7 +37,7 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-import db
+import projects as db     # db.py, pointed at the project that is open
 import qr
 import report_xlsx
 import reports
@@ -393,7 +393,7 @@ def login_gate() -> None:
             st.session_state["permission"] = perm
             st.session_state["just_logged_in"] = True
             try:
-                db.log_login(u.strip())
+                db.login.log_login(u.strip())
             except Exception:
                 pass
             st.rerun()
@@ -417,11 +417,17 @@ def kiosk_auth() -> None:
     # A scan arrives with no project chosen, so look for the token in every
     # project's settings (multi-project deployment) and sign in to the one
     # that issued it - not just the default connection.
-    projs = list(db.project_list().items()) or [(None, db.DEFAULT_CONN)]
-    found, any_on, errs = None, False, []
-    for pname, cname in projs:
+    found, any_on, errs, projs = None, False, [], []
+    for pname, cname in list(db.project_list().items()) or [(None, db.DEFAULT_CONN)]:
         try:
-            df = db._conn_for(cname).query(
+            _ps = db.all_projects(cname)
+        except Exception as e:
+            errs.append(f"{pname or cname}: {type(e).__name__}")
+            continue
+        projs += [(pn, cname, sc) for sc, pn in zip(_ps["schema_name"], _ps["name"])]
+    for pname, cname, schema in projs:
+        try:
+            df = db.conn_for(cname, schema).query(
                 "SELECT key, value FROM project_settings "
                 "WHERE key IN ('kiosk_token','kiosk_user')", ttl=0)
         except Exception as e:
@@ -431,7 +437,7 @@ def kiosk_auth() -> None:
         if s.get("kiosk_token") and s.get("kiosk_user"):
             any_on = True
             if k == s["kiosk_token"]:
-                found = (pname, cname, s["kiosk_user"])
+                found = (pname, cname, schema, s["kiosk_user"])
                 break
     if not found:
         if errs and not any_on:
@@ -444,9 +450,9 @@ def kiosk_auth() -> None:
         else:
             fail("Kiosk mode is switched off on the QR labels page.")
         return
-    pname, cname, kuser = found
+    pname, cname, schema, kuser = found
     try:
-        row = db._conn_for(cname).query(
+        row = db.login._conn_for(cname).query(
             "SELECT permission FROM user_credentials WHERE username = :u",
             params={"u": kuser}, ttl=0)
     except Exception as e:
@@ -458,9 +464,9 @@ def kiosk_auth() -> None:
              "the QR labels page.")
         return
     st.session_state.pop("kiosk_fail", None)
-    if pname is not None:                 # multi-project: open the right DB
-        st.session_state["conn_name"] = cname
-        st.session_state["project"] = pname
+    st.session_state["conn_name"] = cname
+    st.session_state["tp_schema"] = schema      # the label's own project, and no other
+    st.session_state["project"] = pname
     st.session_state["user"] = kuser
     st.session_state["permission"] = row.iloc[0]["permission"]
     st.session_state["kiosk"] = True
@@ -631,7 +637,7 @@ _PAGE_NAMES = [
     "Monthly report", "Update progress", "QC update", "Scan & update",
     "Field workers", "QR labels", "Delivery", "Classified report & master database",
     "QC WCS", "ISO drawings", "Inventory", "Manpower", "Daily concerns",
-    "Shop fab plan", "Activity",
+    "Projects", "Shop fab plan", "Activity",
     "Data admin", "Users",
 ]
 
@@ -650,6 +656,46 @@ if not st.session_state.get("user"):
                            default=(i == 0))
                    for i, n in enumerate(_PAGE_NAMES)], position="hidden")
 login_gate()
+
+
+# ---- the open project -----------------------------------------------
+# What survives changing project. Everything else in the session is dropped, so
+# no filter, ticked row or half-typed figure from one project reaches another.
+_KEEP_ON_SWITCH = ("user", "permission", "conn_name", "theme_choice", "last_active",
+                   "just_logged_in", "pending_scan", "pending_path", "kiosk", "_dark")
+
+
+def _open_project(schema: str) -> None:
+    kept = {k: st.session_state[k] for k in _KEEP_ON_SWITCH if k in st.session_state}
+    st.session_state.clear()
+    st.session_state.update(kept)
+    st.session_state["tp_schema"] = schema
+    st.rerun()
+
+
+def _my_projects() -> dict[str, str]:
+    """{schema: name} the signed-in user may open; also settles which one is open.
+    A phone signed in by a QR label stays in that label's project."""
+    if st.session_state.get("kiosk"):
+        return {db.schema_now(): st.session_state.get("project")}
+    ps = db.mine(st.session_state["user"], st.session_state.get("permission", ""))
+    if not ps:
+        st.info("Your account isn't added to a project yet. Ask an admin to tick a project "
+                "for you on the **Users** page.")
+        if st.button("Sign out"):
+            st.session_state.clear()
+            st.rerun()
+        st.stop()
+    cur = st.session_state.get("tp_schema")
+    if cur not in ps:
+        if cur is not None:                  # hidden, or access taken away, while open
+            _open_project(next(iter(ps)))
+        st.session_state["tp_schema"] = next(iter(ps))
+    st.session_state["project"] = ps[db.schema_now()]
+    return ps
+
+
+_PROJECTS = _my_projects()
 welcome_splash()
 
 # ---- access control -------------------------------------------------
@@ -684,6 +730,7 @@ PAGE_PERMS = {
     "Inventory": ["Inventory"],
     "Manpower": ["Manpower Report"],
     "Daily concerns": ["Manpower Report"],     # was the lower half of Manpower: same people
+    "Projects": [ADMIN],
     "Shop fab plan": [ADMIN],
     "Activity": [ADMIN],
     "Data admin": [ADMIN],
@@ -764,13 +811,13 @@ _ISO = "^[0-9]{4}-[0-9]{2}-[0-9]{2}"
 @st.cache_resource
 def _ensure_edit_log(conn_name: str) -> bool:
     for stmt in (
-        """CREATE TABLE IF NOT EXISTS public.edit_log (
+        """CREATE TABLE IF NOT EXISTS edit_log (
              id bigint generated always as identity primary key,
              at timestamptz not null default now(),
              app_user text, page text not null, action text not null,
              rows_affected integer, detail text)""",
-        "CREATE INDEX IF NOT EXISTS idx_edit_log_at ON public.edit_log (at DESC)",
-        "ALTER TABLE public.edit_log ENABLE ROW LEVEL SECURITY",
+        "CREATE INDEX IF NOT EXISTS idx_edit_log_at ON edit_log (at DESC)",
+        "ALTER TABLE edit_log ENABLE ROW LEVEL SECURITY",
     ):
         try:
             db.execute(stmt)
@@ -824,8 +871,11 @@ _DOMINANT_SQL = "strpos(upper(coalesce(remark,'')), '[SCOPE: DOMINANT]') > 0"
 def _naec_only() -> bool:
     """True while pages are narrowed to NAEC scope. A database with no scope
     marks at all (another project) is never narrowed - it would show nothing."""
-    if not st.session_state.get("naec_only", True):
-        return False
+    return st.session_state.get("naec_only", True) and _scope_marks()
+
+
+def _scope_marks() -> bool:
+    """The open project's joints carry scope marks."""
     return bool(db.query(f"SELECT EXISTS (SELECT 1 FROM spools WHERE {_NAEC_SQL}) v",
                          ttl=60)["v"].iloc[0])
 
@@ -2076,7 +2126,7 @@ def page_fab_plan() -> None:
     show = st.checkbox("Show on Overview", value=cur.get("show", True), key=k + "show")
     client = st.checkbox("Also show it to view-only accounts, such as a client's",
                          value=bool(cur.get("client")), key=k + "client", disabled=not show)
-    vo = db.query("SELECT username, permission FROM user_credentials ORDER BY username", ttl=0)
+    vo = db.login.query("SELECT username, permission FROM user_credentials ORDER BY username", ttl=0)
     vo = [u for u, x in zip(vo["username"], vo["permission"]) if _view_only(x)]
     st.caption(f"View-only accounts now: {', '.join(vo) or 'none'}")
     if src == "tracking":
@@ -2158,6 +2208,105 @@ def page_fab_plan() -> None:
                 st.session_state["_fab_rev"] = st.session_state.get("_fab_rev", 0) + 1
                 st.session_state["_fab_msg"] = f"Saved {len(daily)} day(s) for {cur['name']}."
                 st.rerun()
+
+
+def page_projects() -> None:
+    st.header("Projects")
+    st.caption("Each project has its own joints, work orders, drawings, plan, manpower and "
+               "reports. Sign-ins are shared: who may open which project is on **Users**.")
+    ps = db.all_projects(hidden=True)
+    names = dict(zip(ps["schema_name"], ps["name"]))
+    base = db.login._conn_name()
+    rows = []
+    for r in ps.itertuples():
+        c = db.conn_for(base, r.schema_name).query(
+            f"""SELECT count(*) FILTER (WHERE shop_field='S') AS joints,
+                      coalesce(sum(joint_size) FILTER (WHERE shop_field='S'),0) AS di,
+                      coalesce(sum(joint_size) FILTER (WHERE shop_field='S'
+                               AND coalesce(welding_date,'')<>''),0) AS welded
+                 FROM spools
+                WHERE {_NAEC_SQL} OR NOT EXISTS (SELECT 1 FROM spools WHERE {_NAEC_SQL})""",
+            ttl=30).iloc[0]
+        di = float(c["di"])
+        rows.append({"Project": r.name, "Shop joints": int(c["joints"]), "Shop dia-inch": di,
+                     "Welded": float(c["welded"]) / di * 100 if di else 0.0,
+                     "Status": "Active" if r.active else "Hidden",
+                     "Open now": "●" if r.schema_name == db.schema_now() else ""})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True, column_config={
+        "Shop dia-inch": st.column_config.NumberColumn(format="%.2f"),
+        "Welded": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100)})
+    st.caption("Where joints carry scope marks, NAEC scope only.")
+
+    st.subheader("New project")
+    with st.form("new_project", clear_on_submit=False):
+        name = st.text_input("Project name", placeholder="NAEC-800 Client name", max_chars=60)
+        c = st.columns(2)
+        start = c[0].date_input("Plan start", value=_today(), format="YYYY-MM-DD")
+        target = c[1].date_input("Target completion", value=_today() + timedelta(days=60),
+                                 format="YYYY-MM-DD")
+        users = db.login.query("SELECT username, permission FROM user_credentials "
+                               "ORDER BY username", ttl=0)
+        who = st.multiselect(
+            "Who else can open it", [u for u, p in zip(users["username"], users["permission"])
+                                     if p != "all"],
+            help="Admins open every project. You can change this later on Users.")
+        go = st.form_submit_button("Create project", type="primary")
+    if go:
+        name = " ".join(name.split())
+        if not name:
+            st.error("Give the project a name.")
+        elif name.lower() in {n.lower() for n in names.values()}:
+            st.error("There is already a project with this name.")
+        elif target <= start:
+            st.error("Target completion must be a date **after** the start.")
+        else:
+            try:
+                new = db.create(name, start.isoformat(), target.isoformat(), who,
+                                str(st.session_state.get("user")))
+            except Exception as exc:         # one transaction: rolled back
+                st.error(f"Couldn't create the project. **Nothing was changed.** "
+                         f"({type(exc).__name__})")
+            else:
+                _log_edit("Projects", "Create project",
+                          name + (f"; open to {', '.join(who)}" if who else ""), 1)
+                st.cache_data.clear()
+                st.session_state["_new_project"] = new
+                _notice(f"Created {name}. It is empty until you import its joints.")
+                st.rerun()
+    if (new := st.session_state.get("_new_project")) in names and new != db.schema_now():
+        if st.button(f"Open {names[new]}", type="primary", icon=":material/folder_open:"):
+            _open_project(new)
+
+    st.markdown("**To start a new project**")
+    st.markdown("1. Open it from **Project** at the top of the menu.\n"
+                "2. **Data admin**, Import spools: upload its master sheet, same columns as now.\n"
+                "3. **ISO drawings**: upload its drawings.\n"
+                "4. **Targets & plan**: check the dates, rest days and holidays.")
+    st.download_button("Blank master sheet (.xlsx)", data=reports.build_master_xlsx(
+                           db.query("SELECT * FROM spools WHERE false")),
+                       file_name="master_database_blank.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    st.subheader("Rename or hide a project")
+    pick = st.selectbox("Project", list(names), format_func=names.get, key="proj_edit")
+    row = ps[ps["schema_name"] == pick].iloc[0]
+    new_name = st.text_input("Name", row["name"], key=f"proj_name_{pick}", max_chars=60)
+    first = pick == db.FIRST
+    active = st.checkbox("Active", bool(row["active"]), key=f"proj_active_{pick}", disabled=first,
+                         help="The first project can't be hidden." if first else
+                              "Untick when a project is finished. It leaves the project list; "
+                              "its data is kept.")
+    if st.button("Save", key="proj_save"):
+        new_name = " ".join(new_name.split())
+        if not new_name or new_name.lower() in {n.lower() for s, n in names.items() if s != pick}:
+            st.error("Give the project a name that no other project has.")
+        else:
+            db.save(pick, new_name, active)
+            _log_edit("Projects", "Edit project", f"{row['name']} → {new_name}, "
+                      + ("active" if active else "hidden"), 1)
+            st.cache_data.clear()
+            _notice(f"Saved {new_name}.")
+            st.rerun()
 
 
 def page_targets() -> None:
@@ -3725,20 +3874,21 @@ def _qr_schema_ready() -> bool:
     try:
         return bool(db.query(
             """SELECT (SELECT count(*) FROM information_schema.columns
-                        WHERE table_schema='public' AND table_name='spools'
+                        WHERE table_schema=current_schema() AND table_name='spools'
                           AND column_name IN ('qr_id','fitup_by','welding_by','welder_no',
                                               'fitup_insp_by','welding_insp_by')) = 6
                   AND (SELECT count(*) FROM information_schema.columns
-                        WHERE table_schema='public' AND table_name='field_updates'
+                        WHERE table_schema=current_schema() AND table_name='field_updates'
                           AND column_name IN ('qr_id','joint_no')) = 2
                   AND (SELECT count(*) FROM pg_class
-                        WHERE relnamespace = 'public'::regnamespace AND relrowsecurity
+                        WHERE relnamespace = current_schema()::regnamespace AND relrowsecurity
                           AND relname IN ('field_workers','field_updates','field_pin_fails')) = 3
-                  AND (SELECT count(*) FROM pg_indexes WHERE schemaname='public'
+                  AND (SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema()
                           AND indexname IN ('idx_spools_qr_id','uq_field_workers_name_trade',
                               'uq_field_updates_joint_activity','idx_field_pin_fails_worker')) = 4
                   AND EXISTS (SELECT 1 FROM pg_constraint
                         WHERE conname = 'field_updates_activity_check'
+                          AND connamespace = current_schema()::regnamespace
                           AND position('Welding inspection' in pg_get_constraintdef(oid)) > 0)
                   AS ok""", ttl=0).iloc[0]["ok"])
     except Exception:
@@ -3758,51 +3908,51 @@ def _ensure_qr_schema(conn_name: str) -> bool:
     if _qr_schema_ready():
         return True
     stmts = [
-        "ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS qr_id text",
-        "ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS fitup_by text",
-        "ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS welding_by text",
-        "ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS welder_no text",
+        "ALTER TABLE spools ADD COLUMN IF NOT EXISTS qr_id text",
+        "ALTER TABLE spools ADD COLUMN IF NOT EXISTS fitup_by text",
+        "ALTER TABLE spools ADD COLUMN IF NOT EXISTS welding_by text",
+        "ALTER TABLE spools ADD COLUMN IF NOT EXISTS welder_no text",
         # who signed off each inspection, mirroring fitup_by / welding_by
-        "ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS fitup_insp_by text",
-        "ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS welding_insp_by text",
-        "DROP INDEX IF EXISTS public.uq_spools_qr_id",          # was UNIQUE in v1
-        "CREATE INDEX IF NOT EXISTS idx_spools_qr_id ON public.spools (qr_id)",
-        """CREATE TABLE IF NOT EXISTS public.field_workers (
+        "ALTER TABLE spools ADD COLUMN IF NOT EXISTS fitup_insp_by text",
+        "ALTER TABLE spools ADD COLUMN IF NOT EXISTS welding_insp_by text",
+        "DROP INDEX IF EXISTS uq_spools_qr_id",          # was UNIQUE in v1
+        "CREATE INDEX IF NOT EXISTS idx_spools_qr_id ON spools (qr_id)",
+        """CREATE TABLE IF NOT EXISTS field_workers (
              id bigint generated always as identity primary key,
              name text not null, trade text not null,
              stamp_no text, phone text, pin text not null,
              active boolean not null default true,
              registered_at timestamptz not null default now())""",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_field_workers_name_trade "
-        "ON public.field_workers (lower(name), trade)",
-        """CREATE TABLE IF NOT EXISTS public.field_updates (
+        "ON field_workers (lower(name), trade)",
+        """CREATE TABLE IF NOT EXISTS field_updates (
              id bigint generated always as identity primary key,
              spool_id bigint not null, qr_id text, joint_no text,
              activity text not null, work_date text not null,
              worker_id bigint, worker_name text, stamp_no text,
              source text not null default 'qr', app_user text,
              recorded_at timestamptz not null default now())""",
-        "ALTER TABLE public.field_workers ENABLE ROW LEVEL SECURITY",
-        "ALTER TABLE public.field_updates ENABLE ROW LEVEL SECURITY",
-        "ALTER TABLE public.field_updates ADD COLUMN IF NOT EXISTS qr_id text",
-        "ALTER TABLE public.field_updates ADD COLUMN IF NOT EXISTS joint_no text",
+        "ALTER TABLE field_workers ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE field_updates ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE field_updates ADD COLUMN IF NOT EXISTS qr_id text",
+        "ALTER TABLE field_updates ADD COLUMN IF NOT EXISTS joint_no text",
         # QC sign-off added two activities; the original CHECK only allowed
         # Fit-Up and Welding, so a QC scan failed outright on any database
         # built before this. Dropped and re-added, so it self-heals.
-        "ALTER TABLE public.field_updates "
+        "ALTER TABLE field_updates "
         "DROP CONSTRAINT IF EXISTS field_updates_activity_check",
-        "ALTER TABLE public.field_updates ADD CONSTRAINT field_updates_activity_check "
+        "ALTER TABLE field_updates ADD CONSTRAINT field_updates_activity_check "
         "CHECK (activity IN ('Fit-Up','Welding','Fit-Up inspection','Welding inspection'))",
-        "DROP INDEX IF EXISTS public.uq_field_updates_joint_activity",
+        "DROP INDEX IF EXISTS uq_field_updates_joint_activity",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_field_updates_joint_activity "
-        "ON public.field_updates (qr_id, joint_no, activity) WHERE qr_id IS NOT NULL",
+        "ON field_updates (qr_id, joint_no, activity) WHERE qr_id IS NOT NULL",
         # wrong-PIN log for the scan lockout (see _pin_lock_left)
-        """CREATE TABLE IF NOT EXISTS public.field_pin_fails (
+        """CREATE TABLE IF NOT EXISTS field_pin_fails (
              worker_id bigint not null,
              failed_at timestamptz not null default now())""",
         "CREATE INDEX IF NOT EXISTS idx_field_pin_fails_worker "
-        "ON public.field_pin_fails (worker_id, failed_at)",
-        "ALTER TABLE public.field_pin_fails ENABLE ROW LEVEL SECURITY",
+        "ON field_pin_fails (worker_id, failed_at)",
+        "ALTER TABLE field_pin_fails ENABLE ROW LEVEL SECURITY",
     ]
     for s in stmts:
         try:
@@ -3833,10 +3983,10 @@ def _ensure_security(conn_name: str) -> bool:
            BEGIN
              FOR r IN SELECT c.relname
                         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                       WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+                       WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p')
                          AND NOT c.relrowsecurity
              LOOP
-               EXECUTE 'ALTER TABLE public.' || quote_ident(r.relname)
+               EXECUTE 'ALTER TABLE ' || quote_ident(r.relname)
                     || ' ENABLE ROW LEVEL SECURITY';
              END LOOP;
            END $$""",
@@ -3863,9 +4013,9 @@ def _ensure_spool_type(conn_name: str) -> bool:
     deployment only ever provisions whichever database happened to be
     connected first)."""
     try:
-        if db.query("SELECT 1 FROM information_schema.columns WHERE table_schema='public' "
+        if db.query("SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() "
                     "AND table_name='spools' AND column_name='spool_type'", ttl=0).empty:
-            db.execute("ALTER TABLE public.spools ADD COLUMN IF NOT EXISTS spool_type text")
+            db.execute("ALTER TABLE spools ADD COLUMN IF NOT EXISTS spool_type text")
     except Exception:
         pass
     return True
@@ -3956,7 +4106,7 @@ def _register_worker_form(*, key: str, fixed_trade: str | None = None,
     def _finish(kind: str, txt: str) -> None:
         st.session_state[msg_key] = (kind, txt)
         try:                       # server-side trail, for diagnosing by phone
-            db.execute("INSERT INTO user_log (username) VALUES (:u)",
+            db.login.execute("INSERT INTO user_log (username) VALUES (:u)",
                        {"u": f"{st.session_state.get('user', '?')} "
                              f"[register {kind}] {txt[:90]}"})
         except Exception:
@@ -4084,6 +4234,12 @@ def page_scan() -> None:
         else:
             st.error(f"Lookup failed: {e}")
         return
+
+    if js.empty and len(_PROJECTS) > 1:
+        # a label from another project this person may open: go there
+        if _other := db.find_label(code, [p for p in _PROJECTS if p != db.schema_now()]):
+            st.session_state["pending_scan"] = code
+            _open_project(_other)
 
     if js.empty:
         try:
@@ -4464,7 +4620,7 @@ def page_qr_labels() -> None:
                        "as that account (each scan is still signed with the "
                        "worker's own name + PIN). Re-print the labels after you "
                        "enable or regenerate.")
-            _users = db.query("SELECT username, permission FROM user_credentials "
+            _users = db.login.query("SELECT username, permission FROM user_credentials "
                               "ORDER BY username", ttl=0)
             _scan_only = [u for u, p in zip(_users["username"], _users["permission"])
                           if {t.strip() for t in str(p).split(",")} == {"Field Scan"}]
@@ -4569,7 +4725,7 @@ def page_qr_labels() -> None:
                        "readable but stops linking to the joint. Re-print afterwards.")
             if st.button("♻ Wipe & re-code all shop + straight-pipe spools"):
                 try:
-                    db.execute("DROP INDEX IF EXISTS public.uq_spools_qr_id")
+                    db.execute("DROP INDEX IF EXISTS uq_spools_qr_id")
                 except Exception:
                     pass
                 db.write(f"UPDATE spools SET qr_id = NULL WHERE {_qr_scope()}")
@@ -5048,7 +5204,7 @@ def _ensure_dwg_table(conn_name: str) -> bool:
     (ALTER TABLE's exclusive lock would otherwise queue behind readers)."""
     from sqlalchemy import text as _t
     with db.engine().begin() as cx:
-        cx.execute(_t("""CREATE TABLE IF NOT EXISTS public.iso_drawings (
+        cx.execute(_t("""CREATE TABLE IF NOT EXISTS iso_drawings (
             id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
             iso_dwg_no  text NOT NULL,
             filename    text NOT NULL,
@@ -5057,10 +5213,10 @@ def _ensure_dwg_table(conn_name: str) -> bool:
             uploaded_by text,
             uploaded_at timestamptz NOT NULL DEFAULT now())"""))
         cx.execute(_t("CREATE INDEX IF NOT EXISTS idx_iso_drawings_iso "
-                      "ON public.iso_drawings (iso_dwg_no)"))
+                      "ON iso_drawings (iso_dwg_no)"))
         if not cx.execute(_t("SELECT relrowsecurity FROM pg_class WHERE oid = "
-                             "'public.iso_drawings'::regclass")).scalar():
-            cx.execute(_t("ALTER TABLE public.iso_drawings ENABLE ROW LEVEL SECURITY"))
+                             "'iso_drawings'::regclass")).scalar():
+            cx.execute(_t("ALTER TABLE iso_drawings ENABLE ROW LEVEL SECURITY"))
     return True
 
 
@@ -5289,8 +5445,8 @@ def _ensure_bom_wo_no(conn_name: str) -> bool:
     multi-project deployment only ever provisions whichever database
     happened to be connected first)."""
     try:
-        db.execute("ALTER TABLE public.bom ADD COLUMN IF NOT EXISTS wo_no text")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_bom_wo_no ON public.bom (wo_no)")
+        db.execute("ALTER TABLE bom ADD COLUMN IF NOT EXISTS wo_no text")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_bom_wo_no ON bom (wo_no)")
     except Exception:
         pass
     return True
@@ -5308,12 +5464,12 @@ def _ensure_daily_concerns(conn_name: str) -> bool:
     multi-project deployment only ever provisions whichever database
     happened to be connected first)."""
     stmts = [
-        """CREATE TABLE IF NOT EXISTS public.daily_concerns (
+        """CREATE TABLE IF NOT EXISTS daily_concerns (
              id bigint generated always as identity primary key,
              date text not null, category text not null, note text not null,
              raised_by text, created_at timestamptz not null default now())""",
-        "CREATE INDEX IF NOT EXISTS idx_daily_concerns_date ON public.daily_concerns (date)",
-        "ALTER TABLE public.daily_concerns ENABLE ROW LEVEL SECURITY",
+        "CREATE INDEX IF NOT EXISTS idx_daily_concerns_date ON daily_concerns (date)",
+        "ALTER TABLE daily_concerns ENABLE ROW LEVEL SECURITY",
     ]
     for s in stmts:
         try:
@@ -5622,12 +5778,18 @@ def page_users() -> None:
                "Exception: an account with **only** the shop-floor QR scan "
                "grant sees the Scan & update tab and nothing else.")
 
-    users = db.query(
+    users = db.login.query(
         "SELECT username, permission FROM user_credentials ORDER BY username",
         ttl=0,
     )
-    disp = users.assign(access=users["permission"].map(_perm_to_areas))
-    st.dataframe(disp[["username", "access", "permission"]],
+    projs = {s: n for s, n in zip(*(db.all_projects()[c] for c in ("schema_name", "name")))}
+    allowed = db.access()
+    disp = users.assign(
+        access=users["permission"].map(_perm_to_areas),
+        projects=["All projects" if p == "all" else
+                  ", ".join(n for s, n in projs.items() if s in allowed.get(u, ())) or "None"
+                  for u, p in zip(users["username"], users["permission"])])
+    st.dataframe(disp[["username", "projects", "access", "permission"]],
                  use_container_width=True, hide_index=True)
 
     st.subheader("Add / edit a user's access")
@@ -5649,6 +5811,11 @@ def page_users() -> None:
         )
         full = st.checkbox("Full access (every tab)", value=(cur_perm == "all"),
                            key=f"full_{pick}")
+        may = st.multiselect(
+            "Projects this user can open", list(projs), format_func=projs.get,
+            default=[s for s in projs if s in allowed.get(pick, ())] if editing
+                    else [db.schema_now()] if db.schema_now() in projs else [],
+            key=f"projs_{pick}", help="Full access opens every project.")
         st.write("**Grant these tabs:**")
         chosen: list[str] = []
         for tab, grp in GATED_TABS.items():
@@ -5674,11 +5841,16 @@ def page_users() -> None:
             if new_pw:
                 signin.set_password(uname_v, new_pw, perm)
             else:                                  # access only, password untouched
-                db.execute("UPDATE user_credentials SET permission = :perm WHERE username = :u",
+                db.login.execute("UPDATE user_credentials SET permission = :perm WHERE username = :u",
                            {"u": uname_v, "perm": perm})
+            if full:
+                db.drop_access(uname_v)
+            else:
+                db.set_access(uname_v, may)
             _log_edit("Users", "Edit user" if editing else "Add user",
                       f"{uname_v}: access " + (f"{cur_perm or '∅'} → " if editing else "")
-                      + perm + ("; password changed" if editing and pw.strip() else ""), 1)
+                      + perm + "; projects "
+                      + ("all" if full else ", ".join(projs[s] for s in may) or "none") + ("; password changed" if editing and pw.strip() else ""), 1)
             st.cache_data.clear()
             _notice(f"Saved '{uname_v}' — access: {_perm_to_areas(perm)}"
                     + ("" if pw.strip() or not editing else " (password unchanged)"))
@@ -5690,6 +5862,7 @@ def page_users() -> None:
                                    if u != st.session_state["user"]])
     if d2.button("🗑 Delete", disabled=not victim):
         signin.delete_user(victim)
+        db.drop_access(victim)
         _log_edit("Users", "Delete user", victim, 1)
         st.cache_data.clear()
         _notice(f"Deleted '{victim}'.")
@@ -5757,7 +5930,7 @@ def _edit_log_view() -> None:
 
 
 def _signin_log_view() -> None:
-    df = db.query(
+    df = db.login.query(
         """SELECT id, username AS raw,
                   to_char(login_time AT TIME ZONE 'Asia/Kuala_Lumpur',
                           'YYYY-MM-DD HH24:MI:SS') AS ts,
@@ -5803,7 +5976,7 @@ def _signin_log_view() -> None:
 
     st.divider()
     with st.expander("🗑 Reset activity log"):
-        total_n = int(db.query("SELECT count(*) n FROM user_log", ttl=0).iloc[0]["n"])
+        total_n = int(db.login.query("SELECT count(*) n FROM user_log", ttl=0).iloc[0]["n"])
         st.caption(f"`user_log` currently holds **{total_n:,}** row(s). This only "
                    "clears the sign-in/activity history — it doesn't touch spools, "
                    "manpower, or anything else, and the **Edit log** tab is kept.")
@@ -5814,7 +5987,7 @@ def _signin_log_view() -> None:
             cutoff = st.date_input("Delete entries before", key="act_reset_cutoff",
                                    value=_today() - timedelta(days=90),
                                    format="YYYY-MM-DD")
-            n_to_del = int(db.query(
+            n_to_del = int(db.login.query(
                 "SELECT count(*) n FROM user_log WHERE login_time < :c",
                 {"c": cutoff.isoformat()}, ttl=0,
             ).iloc[0]["n"])
@@ -5827,9 +6000,9 @@ def _signin_log_view() -> None:
         if st.button("🗑 Reset activity log", type="primary",
                      disabled=not (confirm and n_to_del)):
             if cutoff is None:
-                db.execute("DELETE FROM user_log")
+                db.login.execute("DELETE FROM user_log")
             else:
-                db.execute("DELETE FROM user_log WHERE login_time < :c",
+                db.login.execute("DELETE FROM user_log WHERE login_time < :c",
                           {"c": cutoff.isoformat()})
             _log_edit("Activity", "Reset sign-in log",
                       "everything" if cutoff is None else f"before {cutoff.isoformat()}",
@@ -5865,7 +6038,7 @@ def _empty_table(cx, table: str = "spools") -> None:
     just continue the numbering."""
     from sqlalchemy import text as _t
     cx.execute(_t("SET LOCAL lock_timeout = '20s'"))
-    cx.execute(_t(f"DELETE FROM public.{table}"))
+    cx.execute(_t(f"DELETE FROM {table}"))
 
 
 # What the shop saves in the app day to day. An Excel import replaces every
@@ -5926,19 +6099,19 @@ def page_admin() -> None:
         if st.button("📸 In-database snapshot of spools"):
             name = _SNAP_PREFIX + pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
             with eng.begin() as cx:
-                cx.execute(_t(f'CREATE TABLE public."{name}" AS SELECT * FROM public.spools'))
+                cx.execute(_t(f'CREATE TABLE "{name}" AS SELECT * FROM spools'))
                 # a full copy of spools - keep it off the public REST API
-                cx.execute(_t(f'ALTER TABLE public."{name}" ENABLE ROW LEVEL SECURITY'))
+                cx.execute(_t(f'ALTER TABLE "{name}" ENABLE ROW LEVEL SECURITY'))
             _log_edit("Data admin", "Create snapshot", name, int(live))
             st.success(f"Created snapshot table `{name}`.")
     with c2:
         tables = {
-            t: db.query(f"SELECT * FROM {t}", ttl=0)
+            t: (db.login if t.startswith("user_") else db).query(f"SELECT * FROM {t}", ttl=0)
             for t in ["spools", "manpower_reports", "bom", "inventory",
                       "user_log", "user_sessions", "edit_log"]
         }
         # users and their access, never the password column
-        tables["user_credentials"] = db.query(
+        tables["user_credentials"] = db.login.query(
             "SELECT username, permission, created_at FROM user_credentials", ttl=0)
         st.download_button(
             "⬇ Full backup workbook (.xlsx)",
@@ -5949,19 +6122,19 @@ def page_admin() -> None:
 
     snaps = db.query(
         """SELECT table_name FROM information_schema.tables
-           WHERE table_schema='public' AND table_name LIKE :p
+           WHERE table_schema=current_schema() AND table_name LIKE :p
            ORDER BY table_name DESC""",
         {"p": _SNAP_PREFIX + "%"}, ttl=0,
     )["table_name"].tolist()
     if snaps:
         st.write("**Existing snapshots**")
         pick = st.selectbox("Snapshot", snaps)
-        n = db.query(f'SELECT count(*) c FROM public."{pick}"', ttl=0).iloc[0]["c"]
+        n = db.query(f'SELECT count(*) c FROM "{pick}"', ttl=0).iloc[0]["c"]
         cc1, cc2 = st.columns(2)
         if cc1.button(f"♻ Restore `{pick}` ({n:,} rows) into spools"):
             cols = db.query(
                 """SELECT column_name FROM information_schema.columns
-                   WHERE table_schema='public' AND table_name='spools'
+                   WHERE table_schema=current_schema() AND table_name='spools'
                      AND column_name <> 'id'
                    ORDER BY ordinal_position""", ttl=0,
             )["column_name"].tolist()
@@ -5970,8 +6143,8 @@ def page_admin() -> None:
                 with eng.begin() as cx:
                     _empty_table(cx)
                     cx.execute(_t(
-                        f'INSERT INTO public.spools ({collist}) '
-                        f'SELECT {collist} FROM public."{pick}"'
+                        f'INSERT INTO spools ({collist}) '
+                        f'SELECT {collist} FROM "{pick}"'
                     ))
             except Exception as exc:          # whole transaction rolled back
                 st.error(_BUSY_MSG if "lock" in str(exc).lower() or "cancel" in str(exc).lower()
@@ -5984,7 +6157,7 @@ def page_admin() -> None:
                 st.success(f"Restored {n:,} rows from `{pick}`.")
         if cc2.button(f"🗑 Drop `{pick}`"):
             with eng.begin() as cx:
-                cx.execute(_t(f'DROP TABLE public."{pick}"'))
+                cx.execute(_t(f'DROP TABLE "{pick}"'))
             _log_edit("Data admin", "Drop snapshot", f"{pick} ({int(n):,} rows)")
             _notice(f"Dropped `{pick}`.")
             st.rerun()
@@ -6076,7 +6249,7 @@ def page_admin() -> None:
         )
         if st.button("🚚 Replace spools now", type="primary", disabled=not confirm):
             has_qr = not db.query(
-                "SELECT 1 FROM information_schema.columns WHERE table_schema='public' "
+                "SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() "
                 "AND table_name='spools' AND column_name='qr_id'", ttl=0,
             ).empty
             relinked = names_kept = saved_kept = 0
@@ -6084,8 +6257,8 @@ def page_admin() -> None:
               with eng.begin() as cx:
                 if auto_snap:
                     sname = _SNAP_PREFIX + pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
-                    cx.execute(_t(f'CREATE TABLE public."{sname}" AS SELECT * FROM public.spools'))
-                    cx.execute(_t(f'ALTER TABLE public."{sname}" ENABLE ROW LEVEL SECURITY'))
+                    cx.execute(_t(f'CREATE TABLE "{sname}" AS SELECT * FROM spools'))
+                    cx.execute(_t(f'ALTER TABLE "{sname}" ENABLE ROW LEVEL SECURITY'))
                 _kk = ("iso_dwg_no", "line_no", "iso_run_no", "dwg_spool_no")
                 _jk = _kk + ("joint_no",)
                 if has_qr:
@@ -6093,20 +6266,20 @@ def page_admin() -> None:
                     cx.execute(_t(
                         "CREATE TEMP TABLE _qr_keep ON COMMIT DROP AS "
                         f"SELECT DISTINCT {', '.join(_kk)}, qr_id "
-                        "FROM public.spools WHERE coalesce(qr_id,'') <> ''"
+                        "FROM spools WHERE coalesce(qr_id,'') <> ''"
                     ))
                     # and the fitter / welder names, by joint key
                     cx.execute(_t(
                         "CREATE TEMP TABLE _by_keep ON COMMIT DROP AS "
                         f"SELECT DISTINCT {', '.join(_jk)}, fitup_by, welding_by "
-                        "FROM public.spools "
+                        "FROM spools "
                         "WHERE coalesce(fitup_by,'')<>'' OR coalesce(welding_by,'')<>''"
                     ))
                 if keep_saved:
                     cx.execute(_t(
                         "CREATE TEMP TABLE _prog_keep ON COMMIT DROP AS "
                         f"SELECT DISTINCT ON ({', '.join(_jk)}) {', '.join(_jk)}, "
-                        f"{', '.join(_PROGRESS_COLS)} FROM public.spools "
+                        f"{', '.join(_PROGRESS_COLS)} FROM spools "
                         f"ORDER BY {', '.join(_jk)}, welding_date DESC NULLS LAST"
                     ))
                 _empty_table(cx)
@@ -6121,20 +6294,20 @@ def page_admin() -> None:
                         f"(coalesce(trim(s.{c}),'') = '' AND coalesce(trim(k.{c}),'') <> '')"
                         for c in _PROGRESS_COLS)
                     saved_kept = cx.execute(_t(
-                        f"UPDATE public.spools s SET {_set} "
+                        f"UPDATE spools s SET {_set} "
                         f"FROM _prog_keep k WHERE {_mk} AND ({_any})"
                     )).rowcount
                 if has_qr:
                     _m = " AND ".join(
                         f"coalesce(s.{c},'') = coalesce(k.{c},'')" for c in _kk)
                     relinked = cx.execute(_t(
-                        "UPDATE public.spools s SET qr_id = k.qr_id "
+                        "UPDATE spools s SET qr_id = k.qr_id "
                         f"FROM _qr_keep k WHERE s.qr_id IS NULL AND {_m}"
                     )).rowcount
                     _mj = " AND ".join(
                         f"coalesce(s.{c},'') = coalesce(k.{c},'')" for c in _jk)
                     names_kept = cx.execute(_t(
-                        "UPDATE public.spools s "
+                        "UPDATE spools s "
                         "SET fitup_by = k.fitup_by, welding_by = k.welding_by "
                         f"FROM _by_keep k WHERE {_mj}"
                     )).rowcount
@@ -6306,6 +6479,7 @@ _PAGE_FUNCS = {
     "Inventory": page_inventory,
     "Manpower": page_manpower,
     "Daily concerns": page_concerns,
+    "Projects": page_projects,
     "Shop fab plan": page_fab_plan,
     "Activity": page_activity,
     "Data admin": page_admin,
@@ -6319,7 +6493,7 @@ _NAV_GROUPS = {
                    "Field workers", "QR labels"],
     "Records":    ["Delivery", "Classified report & master database", "QC WCS",
                    "ISO drawings", "Inventory", "Manpower", "Daily concerns"],
-    "Admin":      ["Shop fab plan", "Activity", "Data admin", "Users"],
+    "Admin":      ["Projects", "Shop fab plan", "Activity", "Data admin", "Users"],
 }
 # Material line icons: render the same on every device, unlike emoji
 _NAV_ICONS = {
@@ -6341,6 +6515,7 @@ _NAV_ICONS = {
     "Inventory": ":material/inventory_2:",
     "Manpower": ":material/groups:",
     "Daily concerns": ":material/report:",
+    "Projects": ":material/folder_open:",
     "Shop fab plan": ":material/trending_down:",
     "Activity": ":material/history:",
     "Data admin": ":material/database:",
@@ -6405,6 +6580,14 @@ if _pp and not st.session_state.get("pending_scan"):
         st.switch_page(_target)
 
 with st.sidebar:
+    if len(_PROJECTS) > 1:
+        # keyed by the open project, so the box always shows the one that is open
+        _to = st.selectbox("Project", list(_PROJECTS), index=list(_PROJECTS).index(db.schema_now()),
+                           format_func=_PROJECTS.get, key=f"tp_pick_{db.schema_now()}")
+        if _to != db.schema_now():
+            st.session_state.pop("pending_scan", None)
+            st.query_params.pop("scan", None)
+            _open_project(_to)
     for _grp, _names in _NAV_GROUPS.items():
         _shown = [n for n in _names if n in _pages]
         if not _shown:                    # e.g. a shop-floor account sees one group
@@ -6429,7 +6612,7 @@ with st.sidebar:
         + "</div></div>",
         unsafe_allow_html=True,
     )
-    if _perm == "all":
+    if _perm == "all" and _scope_marks():
         st.toggle("NAEC scope only", value=True, key="naec_only",
                   help="On: dashboards, reports and work lists count NAEC joints "
                        "only. Off: every scope in the database. Only your own view "
@@ -6462,6 +6645,8 @@ with st.sidebar:
                 pass
             st.rerun()
 
+if len(_PROJECTS) > 1:                       # the sidebar is folded away on a phone
+    st.caption(f":material/folder_open: {_PROJECTS[db.schema_now()]}")
 if pg.title in _SCOPED_PAGES and _naec_only():
     _hid = db.query(
         f"""SELECT coalesce(sum(joint_size) FILTER (WHERE {_DOMINANT_SQL}),0)     AS dom,

@@ -1,5 +1,27 @@
 # Running the app for more than one project
 
+## In the app: the Projects page  (recommended)
+
+An admin opens **Projects**, types a name and dates, and presses **Create project**.
+Then: pick it in **Project** at the top of the menu, import its master sheet on
+**Data admin**, upload its drawings. Who may open it is set on **Users**.
+
+- Same website, same database, same sign-ins. Nothing to set up in Supabase or Secrets.
+- Each project has its own tables, in its own schema: the first project stays in
+  `public`, every other one is `proj_<name>`. How that works, and the one rule for
+  SQL in `app.py`: see the top of `streamlit_app/projects.py`.
+- The list is `public.app_projects`; who may open what is `public.app_project_access`
+  (admins open everything).
+- **New column on a project table:** run the `ALTER TABLE` in every schema in
+  `app_projects`, or let one of the `_ensure_...` functions in `app.py` do it - they
+  run once per project.
+- The nightly backup takes every project.
+
+The rest of this file is the older way, one whole Supabase database per project. It
+still works, and suits a project that must not share a database with the others.
+
+---
+
 Model: **one Supabase database per project, each with its own
 `user_credentials`.** Nothing is shared between projects — separate
 database, separate users, separate backups.
@@ -9,7 +31,7 @@ Streamlit deployment per project.
 
 ---
 
-## One website, project picker at sign-in  (recommended)
+## One website, project picker at sign-in
 
 The app already supports this. In `streamlit_app/.streamlit/secrets.toml`
 (or the Streamlit Cloud **Secrets** box) add a `[projects]` table and one

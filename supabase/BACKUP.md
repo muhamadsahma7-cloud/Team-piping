@@ -6,7 +6,9 @@ dumps the app's data, encrypts it, and keeps it on GitHub for **30 days**, away
 from Supabase. If the Supabase project is lost, paused for good, or wiped by
 mistake, you can still restore the data.
 
-- **What's included:** everything in the `public` schema. That covers spools,
+- **What's included:** everything in the `public` schema (the first project and
+  everybody's sign-ins) and in every `proj_...` schema (one for each project added
+  on the app's **Projects** page). That covers spools,
   manpower, BOM and inventory, users, the edit and sign-in logs, field workers
   and scans, QC WCS documents, ISO drawings, settings, and the
   `backup_spools_*` snapshots.
@@ -61,11 +63,12 @@ You need `gpg` and `pg_restore`:
 3. **Or restore just one table into the live project.** This example restores
    `spools`:
    - First take an in-database snapshot on **Data admin**, so you can undo.
-   - Empty the table and load the backup's rows:
+   - Empty the table and load the backup's rows. For another project, write its
+     schema (`proj_...`) in place of `public`, both times:
 
      ```bash
      psql "<live URL>" -c "DELETE FROM public.spools"
-     pg_restore --data-only --no-owner -t spools -d "<live URL>" team_piping.dump
+     pg_restore --data-only --no-owner -n public -t spools -d "<live URL>" team_piping.dump
      ```
 
 ## Things to know
