@@ -48,8 +48,10 @@ Use the **Session pooler** host (IPv4). Save → the app reboots.
 - App → Settings → **Sharing**: set to *"Only specific people can view this app"*
   and add your team's emails (otherwise the URL is public — anyone still hits the
   login screen, but keep it restricted).
-- The `user_credentials` table still holds **plaintext passwords**. Before wider
-  rollout, move to hashed passwords (pgcrypto `crypt()`), or Supabase Auth.
+- Sign-in checks a salted hash (`signin.py`). A second, encrypted copy of each
+  password lets an admin read it on **Users** (`pwview.py`); its key is made from the
+  database password in Secrets. Changing the database password makes those copies
+  unreadable, not the sign-ins.
 - In Supabase → **Database → Backups**, confirm daily backups are on.
 
 ## Updating later

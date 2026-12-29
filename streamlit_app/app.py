@@ -38,6 +38,7 @@ import pandas as pd
 import streamlit as st
 
 import projects as db     # db.py, pointed at the project that is open
+import pwview
 import qr
 import report_xlsx
 import reports
@@ -5766,6 +5767,40 @@ def _perm_to_areas(perm: str) -> str:
     return ", ".join(hits) if hits else "View only"
 
 
+def _see_password(usernames: list[str]) -> None:
+    """Admin reads one password at a time. It is on screen for this run only: nothing
+    is kept in the session, so the next click or page takes it away."""
+    st.subheader("See a password")
+    try:
+        if n := pwview.lock_old():
+            _log_edit("Users", "Encrypt old passwords", f"{n} account(s), passwords unchanged", n)
+        can = pwview.readable()
+    except pwview.Unavailable as exc:
+        st.warning(f"Passwords can't be shown right now: {exc}. Signing in is not affected.")
+        return
+    except Exception as exc:                 # the rest of the page must still open
+        st.warning(f"Passwords can't be shown right now ({type(exc).__name__}). "
+                   "Signing in is not affected.")
+        return
+    c = st.columns([3, 1], vertical_alignment="bottom")
+    who = c[0].selectbox("Whose password", usernames, key="pw_who")
+    if c[1].button("Show password", icon=":material/visibility:", use_container_width=True):
+        try:
+            pw = pwview.reveal(who, str(st.session_state.get("user")))
+        except PermissionError:
+            st.error("Admin only.")
+            return
+        if pw is None:
+            st.info(f"There is no readable copy of **{who}**'s password. Set a new one below "
+                    "and it can be shown from then on.")
+        else:
+            _log_edit("Users", "Show password", who)
+            st.code(pw, language=None)
+            st.caption("Hidden again at your next click.")
+    if no := [u for u in usernames if u not in can]:
+        st.caption("Nothing to show until a new password is set: " + ", ".join(no) + ".")
+
+
 def page_users() -> None:
     st.header("Users & access")
     if st.session_state.get("permission") != "all":
@@ -5791,6 +5826,8 @@ def page_users() -> None:
                   for u, p in zip(users["username"], users["permission"])])
     st.dataframe(disp[["username", "projects", "access", "permission"]],
                  use_container_width=True, hide_index=True)
+
+    _see_password(list(users["username"]))
 
     st.subheader("Add / edit a user's access")
     pick = st.selectbox("User", ["＋ new user"] + list(users["username"]))
@@ -5840,6 +5877,10 @@ def page_users() -> None:
             perm = "all" if full else (",".join(chosen) if chosen else "view-only")
             if new_pw:
                 signin.set_password(uname_v, new_pw, perm)
+                try:
+                    pwview.keep(uname_v, new_pw)
+                except Exception:                  # saved all the same, only not viewable
+                    pass
             else:                                  # access only, password untouched
                 db.login.execute("UPDATE user_credentials SET permission = :perm WHERE username = :u",
                            {"u": uname_v, "perm": perm})
@@ -5862,14 +5903,17 @@ def page_users() -> None:
                                    if u != st.session_state["user"]])
     if d2.button("🗑 Delete", disabled=not victim):
         signin.delete_user(victim)
+        try:
+            pwview.drop(victim)
+        except Exception:                          # a copy without its user shows nothing
+            pass
         db.drop_access(victim)
         _log_edit("Users", "Delete user", victim, 1)
         st.cache_data.clear()
         _notice(f"Deleted '{victim}'.")
         st.rerun()
 
-    st.caption("Passwords can't be shown. If a user forgets theirs, set a new one "
-               "above. Changes take effect at the user's next sign-in.")
+    st.caption("Changes take effect at the user's next sign-in.")
 
 
 def _split_activity(raw: str) -> tuple[str, str]:
